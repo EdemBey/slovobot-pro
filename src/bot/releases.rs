@@ -36,6 +36,22 @@ fn releases() -> impl Iterator<Item = (&'static str, &'static str)> {
     })
 }
 
+/// Inline Markdown of a changelog line: `code` spans become `<code>`, the rest is escaped.
+fn push_inline(reply: &mut String, text: &str) {
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('`')
+        && let Some((literal, tail)) = after.split_once('`')
+    {
+        reply.push_str(&escape_html(before));
+        reply.push_str("<code>");
+        reply.push_str(&escape_html(literal));
+        reply.push_str("</code>");
+        rest = tail;
+    }
+    reply.push_str(&escape_html(rest));
+}
+
+/// Compact notes for `/changelog`: the first five items, each cut to 120 characters.
 fn append_notes(reply: &mut String, notes: &str) {
     for note in notes
         .lines()
@@ -46,19 +62,42 @@ fn append_notes(reply: &mut String, notes: &str) {
         let note: String = chars.by_ref().take(120).collect();
         let end = if chars.next().is_some() { "…" } else { "" };
         reply.push_str("• ");
-        let mut rest = note.as_str();
-        while let Some((before, after)) = rest.split_once('`')
-            && let Some((literal, tail)) = after.split_once('`')
-        {
-            reply.push_str(&escape_html(before));
-            reply.push_str("<code>");
-            reply.push_str(&escape_html(literal));
-            reply.push_str("</code>");
-            rest = tail;
-        }
-        reply.push_str(&escape_html(rest));
+        push_inline(reply, &note);
         reply.push_str(end);
         reply.push('\n');
+    }
+    reply.push('\n');
+}
+
+/// The whole CHANGELOG section of a release for its announcement post: `###` subheadings
+/// in bold, `- ` items as bullets, other text as is, single blank lines between blocks.
+/// `send_html` splits a section longer than one Telegram message.
+fn append_release_notes(reply: &mut String, notes: &str) {
+    let mut started = false;
+    let mut gap = false;
+    for line in notes.lines().map(str::trim_end) {
+        // Blank lines separate blocks; Markdown link definitions are not post content.
+        if line.trim().is_empty() || (line.starts_with('[') && line.contains("]: ")) {
+            gap = started;
+            continue;
+        }
+        if gap {
+            reply.push('\n');
+            gap = false;
+        }
+        started = true;
+        if let Some(heading) = line.strip_prefix("### ") {
+            reply.push_str("<b>");
+            push_inline(reply, heading.trim());
+            reply.push_str("</b>\n");
+        } else if let Some(item) = line.strip_prefix("- ") {
+            reply.push_str("• ");
+            push_inline(reply, item);
+            reply.push('\n');
+        } else {
+            push_inline(reply, line.trim_start());
+            reply.push('\n');
+        }
     }
     reply.push('\n');
 }
@@ -149,7 +188,7 @@ pub async fn announce_releases(bot: &AppBot, state: &AppState) -> AppResult<bool
                 continue;
             }
             let mut reply = format!("<b>Словобот v{label}</b>\n\n");
-            append_notes(&mut reply, notes);
+            append_release_notes(&mut reply, notes);
             reply.push_str(&format!("<a href=\"https://github.com/websanya/slovobot-pro/releases/tag/v{label}\">Релиз на GitHub</a> · {CHANGELOG_LINK}"));
 
             // Use the same key as chat migration so it cannot copy a claim that Telegram rejects
@@ -221,7 +260,7 @@ pub async fn announce_releases(bot: &AppBot, state: &AppState) -> AppResult<bool
 
 #[cfg(test)]
 mod tests {
-    use super::append_notes;
+    use super::{append_notes, append_release_notes};
 
     #[test]
     fn release_notes_preserve_inline_code_and_escape_html() {
@@ -231,5 +270,23 @@ mod tests {
             reply,
             "• <code>/changelog_post</code> &amp; &lt;release&gt;\n\n"
         );
+    }
+
+    #[test]
+    fn release_posts_keep_the_whole_section() {
+        let long = "длинный пункт ".repeat(20);
+        let notes = format!(
+            "\n### Добавлено\n\n- `/changelog` & <b>\n- {long}\n\n- третий\n- четвёртый\n- пятый\n- шестой\nПросто строка.\n\n\n[1.0.0]: https://example.com\n"
+        );
+        let mut reply = String::new();
+        append_release_notes(&mut reply, &notes);
+        assert_eq!(
+            reply,
+            format!(
+                "<b>Добавлено</b>\n\n• <code>/changelog</code> &amp; &lt;b&gt;\n• {}\n\n• третий\n• четвёртый\n• пятый\n• шестой\nПросто строка.\n\n",
+                long.trim_end()
+            )
+        );
+        assert!(!reply.contains('…'));
     }
 }
