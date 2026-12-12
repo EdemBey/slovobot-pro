@@ -22,6 +22,14 @@ use crate::render::{PollOptionCard, QuoteEntity, QuoteEntityKind, QuoteSpecialCa
 
 /// Safe per-chunk ceiling (Telegram enforces 4096 UTF-16 code units for text messages).
 const MAX_TELEGRAM_HTML_UTF16: usize = 3950;
+/// Long command output (jokes, tops, ratings, stats, changelog) longer than this collapses
+/// into a Telegram expandable blockquote so it does not flood the chat.
+const EXPANDABLE_HTML_MAX_CHARS: usize = 600;
+const EXPANDABLE_HTML_MAX_LINES: usize = 10;
+const EXPANDABLE_BLOCKQUOTE_OPEN: &str = "<blockquote expandable>";
+const EXPANDABLE_BLOCKQUOTE_CLOSE: &str = "</blockquote>";
+const EXPANDABLE_WRAPPER_UTF16: usize =
+    EXPANDABLE_BLOCKQUOTE_OPEN.len() + EXPANDABLE_BLOCKQUOTE_CLOSE.len();
 
 /// Send an HTML text message preserving Telegram Forum `message_thread_id`,
 /// splitting cleanly on line boundaries when exceeding Telegram's 4096-char limit,
@@ -35,13 +43,42 @@ pub async fn send_html(
     html: &str,
 ) -> AppResult<Message> {
     let chunks = split_telegram_html(html, MAX_TELEGRAM_HTML_UTF16);
+    send_html_chunks(bot, metrics, chat_id, thread_id, reply_to, &chunks).await
+}
+
+/// Like [`send_html`] for long command output (jokes, tops, ratings, stats, changelog):
+/// collapses it into `<blockquote expandable>` above the thresholds and prepends
+/// `<b>{title}:</b>` when the message does not already start with its own single-line
+/// `<b>...</b>` heading. Short messages are sent unchanged without the title.
+pub async fn send_html_with_collapse_title(
+    bot: &AppBot,
+    metrics: &Metrics,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    reply_to: Option<teloxide::types::MessageId>,
+    html: &str,
+    collapse_title: Option<&str>,
+) -> AppResult<Message> {
+    let chunks =
+        format_telegram_html_chunks_with_title(html, collapse_title, MAX_TELEGRAM_HTML_UTF16);
+    send_html_chunks(bot, metrics, chat_id, thread_id, reply_to, &chunks).await
+}
+
+async fn send_html_chunks(
+    bot: &AppBot,
+    metrics: &Metrics,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    reply_to: Option<teloxide::types::MessageId>,
+    chunks: &[String],
+) -> AppResult<Message> {
     let mut last_msg = None;
     for (idx, chunk) in chunks.iter().enumerate() {
         let r_to = if idx == 0 { reply_to } else { None };
         let msg = send_html_single(bot, metrics, chat_id, thread_id, r_to, chunk, true).await?;
         last_msg = Some(msg);
     }
-    Ok(last_msg.expect("split_telegram_html always yields at least 1 chunk"))
+    Ok(last_msg.expect("HTML splitting always yields at least 1 chunk"))
 }
 
 async fn send_html_single(
@@ -293,6 +330,160 @@ pub async fn send_chat_action(
             metrics.record_telegram_error(&err);
         }
     }
+}
+
+fn visible_html_stats(html: &str) -> (usize, usize) {
+    let trimmed = html.trim_matches('\n');
+    if trimmed.is_empty() {
+        return (0, 0);
+    }
+
+    let mut chars = 0usize;
+    let mut lines = 1usize;
+    let mut iter = trimmed.chars();
+    while let Some(ch) = iter.next() {
+        match ch {
+            '<' => {
+                for tag_ch in iter.by_ref() {
+                    if tag_ch == '>' {
+                        break;
+                    }
+                }
+            }
+            '&' => {
+                let mut lookahead = iter.clone();
+                let mut closed = false;
+                for (entity_len, entity_ch) in lookahead.by_ref().enumerate() {
+                    if entity_ch == ';' && entity_len > 0 {
+                        closed = true;
+                        break;
+                    }
+                    if !(entity_ch.is_ascii_alphanumeric() || entity_ch == '#') || entity_len >= 10
+                    {
+                        break;
+                    }
+                }
+                if closed {
+                    iter = lookahead;
+                }
+                chars += 1;
+            }
+            '\n' => {
+                lines += 1;
+                chars += 1;
+            }
+            _ => {
+                chars += 1;
+            }
+        }
+    }
+    (chars, lines)
+}
+
+fn has_block_tag(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    lower.contains("<blockquote") || lower.contains("<pre")
+}
+
+fn should_collapse_html(html: &str) -> bool {
+    if has_block_tag(html) {
+        return false;
+    }
+    let (chars, lines) = visible_html_stats(html);
+    chars > EXPANDABLE_HTML_MAX_CHARS || lines > EXPANDABLE_HTML_MAX_LINES
+}
+
+fn split_leading_bold_header(html: &str) -> Option<(&str, &str)> {
+    let (header, rest) = html.split_once("\n\n")?;
+    let header = header.trim_matches('\n');
+    let body = rest.trim_matches('\n');
+    if body.is_empty()
+        || header.contains('\n')
+        || !header.starts_with("<b>")
+        || !header.ends_with("</b>")
+        || header.matches("<b>").count() != 1
+        || header.matches("</b>").count() != 1
+    {
+        return None;
+    }
+    Some((header, body))
+}
+
+/// Format an HTML message for Telegram: split on line boundaries within `max_utf16` and wrap
+/// long messages (> 600 visible chars or > 10 lines) in `<blockquote expandable>` so they do not
+/// flood the chat. A single-line leading `<b>...</b>` heading is kept above the collapsed quote.
+pub fn format_telegram_html_chunks(html: &str, max_utf16: usize) -> Vec<String> {
+    format_telegram_html_chunks_with_title(html, None, max_utf16)
+}
+
+/// Like [`format_telegram_html_chunks`], but when the message is collapsed and does not already
+/// have a leading `<b>...</b>` heading, places `<b>{collapse_title}:</b>` above the quote.
+pub fn format_telegram_html_chunks_with_title(
+    html: &str,
+    collapse_title: Option<&str>,
+    max_utf16: usize,
+) -> Vec<String> {
+    let max_utf16 = max_utf16.max(64);
+    if !should_collapse_html(html) || max_utf16 <= EXPANDABLE_WRAPPER_UTF16 + 16 {
+        return split_telegram_html(html, max_utf16);
+    }
+
+    let headed = if let Some((header, body)) = split_leading_bold_header(html) {
+        Some((std::borrow::Cow::Borrowed(header), body))
+    } else {
+        collapse_title
+            .map(|t| t.trim().trim_end_matches(':').trim_end())
+            .filter(|t| !t.is_empty())
+            .map(|title| {
+                (
+                    std::borrow::Cow::Owned(format!("<b>{}:</b>", escape_html(title))),
+                    html.trim_matches('\n'),
+                )
+            })
+    };
+
+    if let Some((header, body)) = headed {
+        let header_prefix_u16 = header.encode_utf16().count() + 1;
+        let chunk_budget = max_utf16.saturating_sub(EXPANDABLE_WRAPPER_UTF16 + header_prefix_u16);
+        if chunk_budget >= 64 {
+            return split_telegram_html(body, chunk_budget)
+                .into_iter()
+                .enumerate()
+                .map(|(idx, chunk)| {
+                    let trimmed = chunk.trim_matches('\n');
+                    let wrapped = if trimmed.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "{EXPANDABLE_BLOCKQUOTE_OPEN}{trimmed}{EXPANDABLE_BLOCKQUOTE_CLOSE}"
+                        )
+                    };
+                    if idx == 0 {
+                        format!("{header}\n{wrapped}")
+                    } else {
+                        wrapped
+                    }
+                })
+                .filter(|chunk| !chunk.is_empty())
+                .collect();
+        }
+    }
+
+    let trimmed_all = html.trim_matches('\n');
+    let chunk_budget = max_utf16 - EXPANDABLE_WRAPPER_UTF16;
+    split_telegram_html(trimmed_all, chunk_budget)
+        .into_iter()
+        .filter_map(|chunk| {
+            let trimmed = chunk.trim_matches('\n');
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "{EXPANDABLE_BLOCKQUOTE_OPEN}{trimmed}{EXPANDABLE_BLOCKQUOTE_CLOSE}"
+                ))
+            }
+        })
+        .collect()
 }
 
 /// Split an HTML message into chunks whose UTF-16 length does not exceed `max_utf16`,
@@ -1121,5 +1312,136 @@ mod tests {
             );
         }
         assert_eq!(chunks.join("\n"), big);
+    }
+
+    #[test]
+    fn keeps_short_messages_unwrapped_and_counts_visible_html_only() {
+        let short_toxic = "Токсик чата: Иван 🙊";
+        assert_eq!(
+            format_telegram_html_chunks(short_toxic, MAX_TELEGRAM_HTML_UTF16),
+            vec![short_toxic]
+        );
+
+        let at_limit_lines = ["строка"; EXPANDABLE_HTML_MAX_LINES].join("\n");
+        assert_eq!(
+            format_telegram_html_chunks(&at_limit_lines, MAX_TELEGRAM_HTML_UTF16),
+            vec![at_limit_lines]
+        );
+
+        let exact_limit_with_tags = format!(
+            "<b>{}</b> <a href=\"https://www.anekdot.ru/id/123456/\">.</a>",
+            "&lt;".repeat(EXPANDABLE_HTML_MAX_CHARS - 2)
+        );
+        let chunks = format_telegram_html_chunks(&exact_limit_with_tags, MAX_TELEGRAM_HTML_UTF16);
+        assert_eq!(chunks, vec![exact_limit_with_tags]);
+    }
+
+    #[test]
+    fn collapses_long_plain_messages_like_jokes_by_chars_or_lines() {
+        let long_joke = format!(
+            "{} <a href=\"https://www.anekdot.ru/id/42/\">.</a>",
+            "а".repeat(EXPANDABLE_HTML_MAX_CHARS + 1)
+        );
+        let chunks = format_telegram_html_chunks(&long_joke, MAX_TELEGRAM_HTML_UTF16);
+        assert_eq!(chunks.len(), 1);
+        assert!(chunks[0].starts_with("<blockquote expandable>"));
+        assert!(
+            chunks[0].ends_with("<a href=\"https://www.anekdot.ru/id/42/\">.</a></blockquote>")
+        );
+
+        let over_limit_lines = ["— Привет"; EXPANDABLE_HTML_MAX_LINES + 1].join("\n");
+        let chunks = format_telegram_html_chunks(&over_limit_lines, MAX_TELEGRAM_HTML_UTF16);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(
+            chunks[0],
+            format!("<blockquote expandable>{over_limit_lines}</blockquote>")
+        );
+    }
+
+    #[test]
+    fn keeps_leading_bold_header_outside_expandable_blockquote() {
+        let mut rating = String::from("<b>Рейтинг чата</b>\n\n");
+        for i in 1..=10 {
+            rating.push_str(&format!("{i}. Участник {i} — {}\n", 100 - i));
+        }
+        let chunks = format_telegram_html_chunks(&rating, MAX_TELEGRAM_HTML_UTF16);
+        assert_eq!(chunks.len(), 1);
+        assert!(chunks[0].starts_with("<b>Рейтинг чата</b>\n<blockquote expandable>1. Участник 1"));
+        assert!(chunks[0].ends_with("10. Участник 10 — 90</blockquote>"));
+    }
+
+    #[test]
+    fn never_double_wraps_existing_blockquote_or_pre() {
+        let existing = format!(
+            "<blockquote expandable>{}</blockquote>",
+            "а".repeat(EXPANDABLE_HTML_MAX_CHARS + 50)
+        );
+        assert_eq!(
+            format_telegram_html_chunks(&existing, MAX_TELEGRAM_HTML_UTF16),
+            vec![existing]
+        );
+
+        let pre = format!("<pre>{}</pre>", "x\n".repeat(20));
+        assert_eq!(
+            format_telegram_html_chunks(&pre, MAX_TELEGRAM_HTML_UTF16),
+            vec![pre]
+        );
+    }
+
+    #[test]
+    fn multi_chunk_collapsible_messages_keep_balanced_tags_within_utf16_limit() {
+        let mut big_top = String::from("<b>Топ-100 слов чата</b>\n\n");
+        for i in 1..=100 {
+            big_top.push_str(&format!("{i}. Программирование 🚀 ({})\n", 1000 - i));
+        }
+        let chunks = format_telegram_html_chunks(&big_top, 500);
+        assert!(chunks.len() > 2);
+        assert!(chunks[0].starts_with("<b>Топ-100 слов чата</b>\n<blockquote expandable>"));
+        for (idx, chunk) in chunks.iter().enumerate() {
+            assert!(
+                chunk.encode_utf16().count() <= 500,
+                "chunk {idx} exceeded UTF-16 limit"
+            );
+            assert_eq!(chunk.matches("<blockquote expandable>").count(), 1);
+            assert_eq!(chunk.matches("</blockquote>").count(), 1);
+            assert!(chunk.ends_with("</blockquote>"));
+        }
+    }
+
+    #[test]
+    fn adds_collapse_title_only_when_collapsed_and_escapes_html() {
+        let short_joke = "Короткий анекдот.";
+        assert_eq!(
+            format_telegram_html_chunks_with_title(
+                short_joke,
+                Some("Анекдот:"),
+                MAX_TELEGRAM_HTML_UTF16
+            ),
+            vec![short_joke]
+        );
+
+        let long_joke = "а".repeat(EXPANDABLE_HTML_MAX_CHARS + 10);
+        let chunks = format_telegram_html_chunks_with_title(
+            &long_joke,
+            Some("Анекдот <1>"),
+            MAX_TELEGRAM_HTML_UTF16,
+        );
+        assert_eq!(
+            chunks,
+            vec![format!(
+                "<b>Анекдот &lt;1&gt;:</b>\n<blockquote expandable>{long_joke}</blockquote>"
+            )]
+        );
+
+        let with_own_header = format!(
+            "<b>Свой заголовок</b>\n\n{}",
+            "б".repeat(EXPANDABLE_HTML_MAX_CHARS + 20)
+        );
+        let chunks = format_telegram_html_chunks_with_title(
+            &with_own_header,
+            Some("Fallback"),
+            MAX_TELEGRAM_HTML_UTF16,
+        );
+        assert!(chunks[0].starts_with("<b>Свой заголовок</b>\n<blockquote expandable>"));
     }
 }

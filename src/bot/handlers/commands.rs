@@ -16,7 +16,7 @@ use crate::bot::quote_handler::{
 };
 use crate::bot::telegram::{
     EventNotice, is_group_chat, is_message_from_chat_admin, is_thread_not_found, send_chat_action,
-    send_event_notice, send_html,
+    send_event_notice, send_html, send_html_with_collapse_title,
 };
 use crate::bot::{AppBot, AppState, releases};
 use crate::db::archive;
@@ -166,13 +166,14 @@ async fn run_command(
             send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), text).await?;
         }
         BotCommand::Changelog => {
-            send_html(
+            send_html_with_collapse_title(
                 bot,
                 &state.metrics,
                 chat_id,
                 thread_id,
                 Some(msg.id),
                 &releases::changelog_reply(),
+                Some("Последние релизы"),
             )
             .await?;
         }
@@ -205,13 +206,14 @@ async fn run_command(
                 let summary =
                     db_stats::get_chat_stats_with_rank(state_c.db.pool(), chat_id.0, Some(rank))
                         .await?;
-                send_html(
+                send_html_with_collapse_title(
                     &bot_c,
                     &state_c.metrics,
                     chat_id,
                     thread_id,
                     Some(msg_id),
                     &format_chat_stat(&summary),
+                    None,
                 )
                 .await?;
                 Ok(())
@@ -224,25 +226,27 @@ async fn run_command(
             if is_group {
                 let words = db_stats::get_chat_top_words(state.db.pool(), chat_id.0, 100).await?;
                 let title = format!("Топ-100 слов чата {}", msg.chat.title().unwrap_or(""));
-                send_html(
+                send_html_with_collapse_title(
                     bot,
                     &state.metrics,
                     chat_id,
                     thread_id,
                     Some(msg.id),
                     &format_top_words(&title, &words),
+                    None,
                 )
                 .await?;
             } else if let Some(user) = msg.from.as_ref() {
                 let words =
                     db_stats::get_user_top_words(state.db.pool(), user.id.0 as i64, 100).await?;
-                send_html(
+                send_html_with_collapse_title(
                     bot,
                     &state.metrics,
                     chat_id,
                     None,
                     Some(msg.id),
                     &format_top_words("Топ-100 ваших самых частых слов", &words),
+                    None,
                 )
                 .await?;
             }
@@ -357,7 +361,16 @@ async fn run_command(
                     ));
                 }
             }
-            send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), &text).await?;
+            send_html_with_collapse_title(
+                bot,
+                &state.metrics,
+                chat_id,
+                thread_id,
+                Some(msg.id),
+                &text,
+                Some("Без мата"),
+            )
+            .await?;
         }
         BotCommand::Rating => {
             if !is_group {
@@ -374,13 +387,14 @@ async fn run_command(
             }
             let entries = rep::get_rating_leaderboard(state.db.pool(), chat_id.0, 25).await?;
             let title = msg.chat.title().unwrap_or("чата");
-            send_html(
+            send_html_with_collapse_title(
                 bot,
                 &state.metrics,
                 chat_id,
                 thread_id,
                 Some(msg.id),
                 &format_leaderboard(title, &entries),
+                None,
             )
             .await?;
         }
@@ -578,33 +592,45 @@ async fn run_command(
                 )
                 .await;
                 let is_search = matches!(request, AnekRequest::Search(_));
-                let reply: std::borrow::Cow<str> = match jokes::get_anekdot(
-                    state_c.db.pool(),
-                    &state_c.http,
-                    &state_c.metrics,
-                    &state_c.tasks,
-                    &state_c.anek_searches,
-                    &state_c.anekdot_base_url,
-                    request,
-                )
-                .await
-                {
-                    Ok(Some(joke)) => jokes::format_anekdot_html(&joke).into(),
-                    Ok(None) if is_search => "По этой теме анекдотов не нашлось.".into(),
-                    Ok(None) => "Не удалось загрузить анекдот. Попробуйте чуть позже.".into(),
-                    Err(err) => {
-                        record_span_error(&err);
-                        warn!(error_kind = err.kind_str(), "failed to get anekdot");
-                        "Не удалось загрузить анекдот. Попробуйте чуть позже.".into()
-                    }
-                };
-                send_html(
+                let (reply, title): (std::borrow::Cow<str>, Option<&str>) =
+                    match jokes::get_anekdot(
+                        state_c.db.pool(),
+                        &state_c.http,
+                        &state_c.metrics,
+                        &state_c.tasks,
+                        &state_c.anek_searches,
+                        &state_c.anekdot_base_url,
+                        request,
+                    )
+                    .await
+                    {
+                        Ok(Some(joke)) => {
+                            (jokes::format_anekdot_html(&joke).into(), Some("Анекдот:"))
+                        }
+                        Ok(None) if is_search => {
+                            ("По этой теме анекдотов не нашлось.".into(), None)
+                        }
+                        Ok(None) => (
+                            "Не удалось загрузить анекдот. Попробуйте чуть позже.".into(),
+                            None,
+                        ),
+                        Err(err) => {
+                            record_span_error(&err);
+                            warn!(error_kind = err.kind_str(), "failed to get anekdot");
+                            (
+                                "Не удалось загрузить анекдот. Попробуйте чуть позже.".into(),
+                                None,
+                            )
+                        }
+                    };
+                send_html_with_collapse_title(
                     &bot_c,
                     &state_c.metrics,
                     chat_id,
                     thread_id,
                     Some(msg_id),
                     &reply,
+                    title,
                 )
                 .await?;
                 Ok(())
@@ -643,13 +669,14 @@ async fn run_command(
                 .await
                 {
                     AiJokeOutcome::Joke(j) => {
-                        send_html(
+                        send_html_with_collapse_title(
                             &bot_c,
                             &state_c.metrics,
                             chat_id,
                             thread_id,
                             Some(msg_id),
                             &escape_html(&j),
+                            Some("ИИ-анекдот"),
                         )
                         .await?;
                     }
@@ -1002,7 +1029,16 @@ async fn handle_me_command(bot: &AppBot, state: &AppState, msg: &Message) -> App
             Some(stat) => {
                 let html =
                     format_user_chat_me(&user_display_name(user), &stat, &state.bot_username);
-                send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), &html).await?;
+                send_html_with_collapse_title(
+                    bot,
+                    &state.metrics,
+                    chat_id,
+                    thread_id,
+                    Some(msg.id),
+                    &html,
+                    Some("Моя статистика"),
+                )
+                .await?;
             }
             None => {
                 send_html(
@@ -1019,7 +1055,16 @@ async fn handle_me_command(bot: &AppBot, state: &AppState, msg: &Message) -> App
     } else {
         let stat = db_stats::get_user_global_stats(state.db.pool(), user.id.0 as i64).await?;
         let html = format_user_dm_me(&user_mention(user), &stat);
-        send_html(bot, &state.metrics, chat_id, None, Some(msg.id), &html).await?;
+        send_html_with_collapse_title(
+            bot,
+            &state.metrics,
+            chat_id,
+            None,
+            Some(msg.id),
+            &html,
+            Some("Моя статистика"),
+        )
+        .await?;
     }
     Ok(())
 }
