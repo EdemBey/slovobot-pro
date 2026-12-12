@@ -1,0 +1,22 @@
+name: Вопросы
+description: Получить помощь с командами, правами бота или настройкой сервера.
+labels: [question]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [Руководство пользователя](https://github.com/websanya/slovobot-pro/blob/main/docs/USER_GUIDE.md) · [Руководство администратора](https://github.com/websanya/slovobot-pro/blob/main/docs/ADMIN_GUIDE.md)
+
+        Не публикуйте токены, пароли, содержимое `.env` и личные данные.
+  - type: textarea
+    id: question
+    attributes:
+      label: С чем нужна помощь?
+      placeholder: Какие права нужны боту, чтобы учитывать реакции в группе?
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Что уже пробовали?
+      description: Если это поможет разобраться, укажите команды, настройки и ответы бота.

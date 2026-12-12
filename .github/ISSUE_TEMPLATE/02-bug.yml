@@ -1,0 +1,49 @@
+name: Ошибки
+description: Сообщить о сбое или неожиданном поведении бота.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Это публичное обращение. Скройте токены, пароли и личные данные в тексте, логах и скриншотах.
+        Об уязвимости [сообщите приватно](https://github.com/websanya/slovobot-pro/security/advisories/new).
+  - type: dropdown
+    id: context
+    attributes:
+      label: Где возникла ошибка?
+      options:
+        - В группе
+        - В теме группы
+        - В личном чате
+        - При установке, запуске или обновлении
+        - Другое
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Как повторить ошибку?
+      description: Укажите последовательность действий и точный текст команды, если она нужна.
+      placeholder: |
+        1. Открыть тему в группе.
+        2. Ответить на сообщение командой /q.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Что произошло?
+      description: Если бот показал ошибку, приложите её текст или скриншот.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Какого результата вы ожидали?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Версия бота
+      description: Если знаете, укажите номер релиза, тег образа или хеш коммита.

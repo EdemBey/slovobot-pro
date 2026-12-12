@@ -1,0 +1,24 @@
+name: Предложения
+description: Предложить новую команду или улучшить существующую функцию бота.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: use-case
+    attributes:
+      label: В какой ситуации это пригодится?
+      placeholder: Хотим узнать, какие слова чаще всего встречались в чате за последнюю неделю.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Что предлагаете изменить?
+      description: Опишите, что делает пользователь и как отвечает бот.
+      placeholder: Добавить выбор периода в /top. По кнопке «7 дней» бот обновляет список слов.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Как проверить результат?
+      placeholder: Слово, которое встречалось только месяц назад, не попадает в топ за неделю.
