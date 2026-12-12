@@ -2408,7 +2408,9 @@ async fn command_cooldowns_enforce_per_user_and_global_limits() {
 
     // 2. User A repeats /help -> tagged notice in chat, auto-deleted after 1s.
     ctx.mock.take_requests();
-    ctx.send(message(GROUP, 5, USER_A, "/help")).await;
+    let mut repeat = message(GROUP, 5, USER_A, "/help");
+    repeat["from"]["username"] = json!("user_a");
+    ctx.send(repeat).await;
     ctx.drain().await;
     let reqs = ctx.mock.take_requests();
     let user_cd = reqs
@@ -2422,21 +2424,27 @@ async fn command_cooldowns_enforce_per_user_and_global_limits() {
             .unwrap()
             .contains("перед повторным использованием /help")
     );
+    let notice = user_cd.fields["text"].as_str().unwrap();
+    assert!(
+        notice.starts_with(&format!("Tester {USER_A}, ")),
+        "{notice}"
+    );
+    assert!(
+        !notice.contains("user_a"),
+        "the notice must not mention: {notice}"
+    );
     assert!(
         reqs.iter()
             .any(|r| r.method.eq_ignore_ascii_case("deleteMessage")),
         "expected cooldown notice to auto-delete"
     );
 
-    // 3. User A spams /help a 2nd time in same window -> 0 chat replies, 1 warning in DM.
+    // 3. User A repeats /help in the same window -> silence: no chat notice and no DM.
     ctx.send(message(GROUP, 6, USER_A, "/help")).await;
     ctx.drain().await;
-    let dm = only_request(&ctx.mock, "sendMessage");
-    assert_eq!(dm.fields["chat_id"], json!(USER_A));
-    assert!(dm.fields["text"].as_str().unwrap().contains("Не флудите"));
+    assert!(ctx.mock.take_requests().is_empty());
 
-    // 4. User A spams /help a 3rd time -> completely silent.
-    ctx.mock.take_requests();
+    // 4. A third attempt stays silent too.
     ctx.send(message(GROUP, 7, USER_A, "/help")).await;
     ctx.drain().await;
     assert!(ctx.mock.take_requests().is_empty());

@@ -12,8 +12,7 @@ use tracing::{Instrument, debug, field, info_span, warn};
 use crate::bot::commands::{BotCommand, parse_batch_count};
 use crate::bot::cooldowns::{
     CooldownCommandAction, CooldownNoticeAction, CooldownTargetUser, format_chat_cooldown_notice,
-    format_cooldown_settings, format_dm_cooldown_notice, min_self_cooldown_secs,
-    parse_cooldown_args,
+    format_cooldown_settings, min_self_cooldown_secs, parse_cooldown_args,
 };
 use crate::bot::quote_handler::{
     handle_qsettings_command, handle_quote_command, handle_quote_delete, handle_quote_pack_command,
@@ -122,10 +121,7 @@ async fn run_command(
             user_id,
             cmd,
         ) {
-            Box::pin(handle_cooldown_rejection(
-                bot, state, msg, cmd, is_group, user_id, rejection,
-            ))
-            .await?;
+            Box::pin(handle_cooldown_rejection(bot, state, msg, cmd, rejection)).await?;
             return Ok(());
         }
     }
@@ -1061,18 +1057,18 @@ async fn handle_cooldown_rejection(
     state: &AppState,
     msg: &Message,
     cmd: BotCommand,
-    is_group: bool,
-    user_id: i64,
     rejection: crate::bot::cooldowns::CooldownRejection,
 ) -> AppResult<()> {
     let chat_id = msg.chat.id;
     let thread_id = msg.thread_id;
     match rejection.action {
         CooldownNoticeAction::ChatAutoDelete => {
+            // A plain name, not a mention, so the notice pings nobody; ＠ keeps an @handle
+            // inside a display name from turning into one.
             let user_label = msg
                 .from
                 .as_ref()
-                .map(user_mention)
+                .map(|u| user_display_name(u).replace('@', "＠"))
                 .unwrap_or_else(|| "Участник".to_owned());
             let reply = format_chat_cooldown_notice(&user_label, cmd, rejection.hit);
             let sent = send_html(
@@ -1103,22 +1099,6 @@ async fn handle_cooldown_rejection(
                         () = shutdown.cancelled() => {}
                     }
                 });
-            }
-        }
-        CooldownNoticeAction::DmOnly => {
-            if is_group && user_id > 0 {
-                let chat_title = msg.chat.title().unwrap_or("чате");
-                let dm_text = format_dm_cooldown_notice(chat_title, cmd, rejection.hit);
-                if let Err(err) =
-                    send_html(bot, &state.metrics, ChatId(user_id), None, None, &dm_text).await
-                {
-                    debug!(
-                        target: super::LOG_TARGET,
-                        user_id,
-                        error = %err,
-                        "could not deliver cooldown warning in DM"
-                    );
-                }
             }
         }
         CooldownNoticeAction::Silent => {}

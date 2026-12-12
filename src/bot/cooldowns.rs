@@ -19,11 +19,11 @@ pub enum CooldownHit {
 /// How to inform the user when a command is blocked by cooldown without spamming the chat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CooldownNoticeAction {
-    /// Post one short notice in the chat tagging the user and auto-delete it after a few seconds.
+    /// Post one short notice in the chat naming the user (without a mention) and auto-delete it
+    /// after a few seconds.
     ChatAutoDelete,
-    /// User keeps spamming during the same cooldown window: stay silent in chat, send 1 DM warning.
-    DmOnly,
-    /// Already warned in both chat and DM (or an identical global notice is already visible in chat).
+    /// Already told in this cooldown window (or an identical global notice is already visible in
+    /// chat): ignore the command without replying anywhere.
     Silent,
 }
 
@@ -37,7 +37,6 @@ pub struct CooldownRejection {
 struct UserNoticeState {
     window_start: Instant,
     limit_secs: u64,
-    dm_sent: bool,
 }
 
 #[derive(Clone)]
@@ -234,17 +233,9 @@ impl CommandCooldowns {
                 Some(prev)
                     if prev.window_start == window_start && prev.limit_secs == limit_secs =>
                 {
-                    if prev.dm_sent {
-                        action = CooldownNoticeAction::Silent;
-                        Op::Nop
-                    } else {
-                        action = CooldownNoticeAction::DmOnly;
-                        Op::Put(UserNoticeState {
-                            window_start,
-                            limit_secs,
-                            dm_sent: true,
-                        })
-                    }
+                    // Already told in chat during this cooldown window: stay silent.
+                    action = CooldownNoticeAction::Silent;
+                    Op::Nop
                 }
                 _ => {
                     // First rejection for this user in this cooldown window (or after an admin
@@ -265,7 +256,6 @@ impl CommandCooldowns {
                     Op::Put(UserNoticeState {
                         window_start,
                         limit_secs,
-                        dm_sent: false,
                     })
                 }
             });
@@ -314,20 +304,6 @@ pub fn format_chat_cooldown_notice(user_label: &str, cmd: BotCommand, hit: Coold
             format_ru_duration_accusative(remaining_secs as i64)
         ),
     }
-}
-
-pub fn format_dm_cooldown_notice(chat_title: &str, cmd: BotCommand, hit: CooldownHit) -> String {
-    let title = escape_html(chat_title);
-    let name = cmd.metric_name();
-    let remaining_secs = match hit {
-        CooldownHit::User { remaining_secs } | CooldownHit::Global { remaining_secs } => {
-            remaining_secs
-        }
-    };
-    format!(
-        "Не флудите командой /{name} в чате «{title}». Подождите еще {}. ⏳",
-        format_ru_duration_accusative(remaining_secs as i64)
-    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -711,7 +687,7 @@ mod tests {
             })
         );
 
-        // User 1 spams again at t=3 -> no duplicate in chat, escalate to 1 DM warning.
+        // User 1 spams again at t=3 -> already told in chat: no duplicate notice and no DM.
         assert_eq!(
             cds.check_and_record_at(
                 &cfg,
@@ -723,7 +699,7 @@ mod tests {
             ),
             Err(CooldownRejection {
                 hit: CooldownHit::User { remaining_secs: 7 },
-                action: CooldownNoticeAction::DmOnly,
+                action: CooldownNoticeAction::Silent,
             })
         );
 
@@ -1157,23 +1133,44 @@ mod tests {
     }
 
     #[test]
-    fn formats_chat_and_dm_cooldown_notices_with_user_nick_and_escaping() {
+    fn formats_chat_cooldown_notices_with_an_escaped_name() {
         let chat_msg = format_chat_cooldown_notice(
-            "@vasya",
+            "Вася <3",
             BotCommand::Anek,
             CooldownHit::User { remaining_secs: 8 },
         );
-        assert!(chat_msg.starts_with("@vasya, "));
+        assert!(chat_msg.starts_with("Вася &lt;3, "));
         assert!(chat_msg.contains("/anek"));
         assert!(chat_msg.contains("8 секунд"));
 
-        let dm_msg = format_dm_cooldown_notice(
-            "Чат <1>",
+        let global_msg = format_chat_cooldown_notice(
+            "Вася",
             BotCommand::Gif,
             CooldownHit::Global { remaining_secs: 3 },
         );
-        assert!(dm_msg.contains("Чат &lt;1&gt;"));
-        assert!(dm_msg.contains("/gif"));
-        assert!(dm_msg.contains("3 секунды"));
+        assert!(global_msg.contains("/gif"));
+        assert!(global_msg.contains("3 секунды"));
+    }
+
+    #[test]
+    fn cooldowns_stay_off_until_a_chat_enables_them() {
+        let cfg = CooldownsConfig::default();
+        assert_eq!(cfg.limits_for(BotCommand::Anek), (0, 0));
+        assert_eq!(cfg.limits_for(BotCommand::Quote), (0, 0));
+        let cds = CommandCooldowns::new(&cfg);
+        let now = Instant::now();
+        for _ in 0..3 {
+            assert_eq!(
+                cds.check_and_record_at(&cfg, None, -100, 1, BotCommand::Anek, now),
+                Ok(())
+            );
+        }
+
+        let chat = ChatCooldownSettings {
+            user_secs: Some(10),
+            global_secs: Some(5),
+            ..ChatCooldownSettings::default()
+        };
+        assert_eq!(cfg.limits_for_chat(BotCommand::Anek, Some(&chat)), (10, 5));
     }
 }

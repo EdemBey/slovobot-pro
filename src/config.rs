@@ -321,9 +321,11 @@ impl ChatCooldownSettings {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct CooldownsConfig {
-    /// Per-user cooldown per command in a chat (seconds; 0 disables).
+    /// Per-user cooldown per command in a chat (seconds; 0 disables). Off by default:
+    /// chat admins turn cooldowns on for their chat with `/cooldown`.
     pub user_secs: u64,
-    /// Global (per-chat) cooldown per command across all users (seconds; 0 disables).
+    /// Global (per-chat) cooldown per command across all users (seconds; 0, the default,
+    /// disables it).
     pub global_secs: u64,
     /// Auto-delete delay for in-chat cooldown notices (seconds; 0 keeps notices).
     pub notice_delete_secs: u64,
@@ -673,10 +675,10 @@ fn default_min_word_len() -> usize {
     4
 }
 fn default_command_user_cooldown_secs() -> u64 {
-    10
+    0
 }
 fn default_command_global_cooldown_secs() -> u64 {
-    5
+    0
 }
 fn default_command_cooldown_notice_delete_secs() -> u64 {
     5

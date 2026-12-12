@@ -78,10 +78,12 @@ max_render_workers = 2
 min_word_len = 4
 
 [cooldowns]
+# Off by default. Chat admins enable limits for their chat with /cooldown;
+# non-zero values here apply to every chat.
 # Per-user cooldown per command in a chat (seconds; 0 disables; env: COMMAND_USER_COOLDOWN_SECS)
-user_secs = 10
+user_secs = 0
 # Global (per-chat) cooldown per command across all users (seconds; 0 disables; env: COMMAND_GLOBAL_COOLDOWN_SECS)
-global_secs = 5
+global_secs = 0
 # Auto-delete delay for in-chat cooldown notices (seconds; 0 disables auto-delete; env: COMMAND_COOLDOWN_NOTICE_DELETE_SECS)
 notice_delete_secs = 5
 # Optional per-command overrides by canonical command name (e.g. anek, ia, gif, gfi, sfi, sif, q, top):
