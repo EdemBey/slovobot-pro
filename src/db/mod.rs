@@ -1,5 +1,6 @@
 pub mod anek;
 pub mod archive;
+pub mod cooldowns;
 pub mod media_pool;
 pub mod nofuck;
 pub mod quotes;

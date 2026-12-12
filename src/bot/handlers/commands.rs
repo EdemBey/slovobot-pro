@@ -10,6 +10,11 @@ use teloxide::types::{ChatAction, InputFile, ReplyParameters};
 use tracing::{Instrument, debug, field, info_span, warn};
 
 use crate::bot::commands::{BotCommand, parse_batch_count};
+use crate::bot::cooldowns::{
+    CooldownCommandAction, CooldownNoticeAction, CooldownTargetUser, format_chat_cooldown_notice,
+    format_cooldown_settings, format_dm_cooldown_notice, min_self_cooldown_secs,
+    parse_cooldown_args,
+};
 use crate::bot::quote_handler::{
     handle_qsettings_command, handle_quote_command, handle_quote_delete, handle_quote_pack_command,
     handle_quote_position, handle_quote_save, handle_sticker_top_command,
@@ -19,7 +24,9 @@ use crate::bot::telegram::{
     send_event_notice, send_html, send_html_with_collapse_title,
 };
 use crate::bot::{AppBot, AppState, releases};
+use crate::config::{ChatCooldownSettings, CommandCooldownOverride};
 use crate::db::archive;
+use crate::db::cooldowns as db_cooldowns;
 use crate::db::media_pool;
 use crate::db::nofuck::{self, ChallengeStartOutcome};
 use crate::db::rep;
@@ -38,8 +45,8 @@ use crate::features::toxic::format_nomination_outcome;
 use crate::observability::record_span_error;
 
 use super::{
-    get_cached_gif_enabled, get_cached_rep_triggers, spawn_heavy_command, user_display_name,
-    user_mention,
+    get_cached_chat_cooldowns, get_cached_gif_enabled, get_cached_rep_triggers,
+    spawn_heavy_command, user_display_name, user_mention,
 };
 
 const AI_UPSTREAM_ERROR_REPLIES: &[&str] = &[
@@ -67,7 +74,7 @@ pub(super) async fn dispatch_command(
         error.kind = field::Empty,
     );
     async {
-        let result = run_command(bot, state, msg, cmd, args, &mut started).await;
+        let result = Box::pin(run_command(bot, state, msg, cmd, args, &mut started)).await;
         // The offloaded future owns the start time once it has been dispatched.
         if let Some(started) = started {
             state
@@ -94,6 +101,34 @@ async fn run_command(
     let chat_id = msg.chat.id;
     let thread_id = msg.thread_id;
     let is_group = is_group_chat(&msg.chat);
+
+    let skip_cooldown = (!is_group && cmd.is_silently_ignored_in_dm())
+        || (cmd == BotCommand::Cooldown && !args.trim().is_empty());
+    if !skip_cooldown {
+        let chat_settings = if is_group {
+            Some(get_cached_chat_cooldowns(state, chat_id.0).await?)
+        } else {
+            None
+        };
+        let user_id = msg
+            .from
+            .as_ref()
+            .map(|u| u.id.0 as i64)
+            .unwrap_or(chat_id.0);
+        if let Err(rejection) = state.command_cooldowns.check_and_record(
+            &state.cfg.cooldowns,
+            chat_settings.as_deref(),
+            chat_id.0,
+            user_id,
+            cmd,
+        ) {
+            Box::pin(handle_cooldown_rejection(
+                bot, state, msg, cmd, is_group, user_id, rejection,
+            ))
+            .await?;
+            return Ok(());
+        }
+    }
 
     match cmd {
         BotCommand::Start => {
@@ -1013,9 +1048,433 @@ async fn run_command(
         BotCommand::QuoteSettings => {
             handle_qsettings_command(bot, state, msg).await?;
         }
+        BotCommand::Cooldown => {
+            Box::pin(handle_cooldown_command(bot, state, msg, args)).await?;
+        }
     }
 
     Ok(())
+}
+
+async fn handle_cooldown_rejection(
+    bot: &AppBot,
+    state: &AppState,
+    msg: &Message,
+    cmd: BotCommand,
+    is_group: bool,
+    user_id: i64,
+    rejection: crate::bot::cooldowns::CooldownRejection,
+) -> AppResult<()> {
+    let chat_id = msg.chat.id;
+    let thread_id = msg.thread_id;
+    match rejection.action {
+        CooldownNoticeAction::ChatAutoDelete => {
+            let user_label = msg
+                .from
+                .as_ref()
+                .map(user_mention)
+                .unwrap_or_else(|| "Участник".to_owned());
+            let reply = format_chat_cooldown_notice(&user_label, cmd, rejection.hit);
+            let sent = send_html(
+                bot,
+                &state.metrics,
+                chat_id,
+                thread_id,
+                Some(msg.id),
+                &reply,
+            )
+            .await?;
+            let remaining_secs = match rejection.hit {
+                crate::bot::cooldowns::CooldownHit::User { remaining_secs }
+                | crate::bot::cooldowns::CooldownHit::Global { remaining_secs } => remaining_secs,
+            };
+            let configured_delay = state.cfg.cooldowns.notice_delete_secs;
+            if configured_delay > 0 && sent.id.0 > 0 {
+                // Don't leave the notice hanging long after the cooldown has already expired.
+                let delay_secs = configured_delay.min(remaining_secs.max(2));
+                let bot_del = bot.clone();
+                let shutdown = state.shutdown.clone();
+                let sent_id = sent.id;
+                state.tasks.spawn(async move {
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_secs(delay_secs)) => {
+                            let _ = bot_del.delete_message(chat_id, sent_id).await;
+                        }
+                        () = shutdown.cancelled() => {}
+                    }
+                });
+            }
+        }
+        CooldownNoticeAction::DmOnly => {
+            if is_group && user_id > 0 {
+                let chat_title = msg.chat.title().unwrap_or("чате");
+                let dm_text = format_dm_cooldown_notice(chat_title, cmd, rejection.hit);
+                if let Err(err) =
+                    send_html(bot, &state.metrics, ChatId(user_id), None, None, &dm_text).await
+                {
+                    debug!(
+                        target: super::LOG_TARGET,
+                        user_id,
+                        error = %err,
+                        "could not deliver cooldown warning in DM"
+                    );
+                }
+            }
+        }
+        CooldownNoticeAction::Silent => {}
+    }
+    Ok(())
+}
+
+async fn handle_cooldown_command(
+    bot: &AppBot,
+    state: &AppState,
+    msg: &Message,
+    args: &str,
+) -> AppResult<()> {
+    let chat_id = msg.chat.id;
+    let thread_id = msg.thread_id;
+    if !is_group_chat(&msg.chat) {
+        send_html(
+            bot,
+            &state.metrics,
+            chat_id,
+            None,
+            Some(msg.id),
+            "Команда /cooldown работает только в группах.",
+        )
+        .await?;
+        return Ok(());
+    }
+    let replied_user = msg
+        .reply_to_message()
+        .filter(|r| !(msg.is_topic_message && Some(r.id.0) == msg.thread_id.map(|t| t.0.0)))
+        .and_then(|r| r.from.as_ref())
+        .filter(|u| !u.is_bot);
+    let action = parse_cooldown_args(args, replied_user.is_some());
+    match action {
+        CooldownCommandAction::Show => {
+            let chat_cd = get_cached_chat_cooldowns(state, chat_id.0).await?;
+            let labels = load_cooldown_user_labels(state, &chat_cd).await?;
+            let text = format_cooldown_settings(&state.cfg.cooldowns, &chat_cd, &labels, false);
+            send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), &text).await?;
+        }
+        CooldownCommandAction::InvalidUsage => {
+            send_html(
+                bot,
+                &state.metrics,
+                chat_id,
+                thread_id,
+                Some(msg.id),
+                "Использование:\n\
+                 <code>/cooldown</code> — показать текущие кулдауны\n\
+                 <code>/cooldown user 15</code> — личный кулдаун (0 = выкл, можно 2m / 1h)\n\
+                 <code>/cooldown global 5</code> — общий кулдаун в чате\n\
+                 <code>/cooldown gif 30 10</code> — личный и общий для команды (0 0 = выкл)\n\
+                 <code>/cooldown @ник 60</code> или <code>/cooldown @ник gif 120</code> — персонально для участника (или ответом <code>/cooldown 60</code>)\n\
+                 <code>/cooldown reset [команда|@ник]</code> — сбросить к умолчанию",
+            )
+            .await?;
+        }
+        edit_action => {
+            let is_admin = is_message_from_chat_admin(bot, &state.metrics, msg).await;
+            let mut updated = (*get_cached_chat_cooldowns(state, chat_id.0).await?).clone();
+
+            if !is_admin {
+                let sender_uid = msg.from.as_ref().map(|u| u.id.0 as i64);
+                match &edit_action {
+                    CooldownCommandAction::SetTargetUser {
+                        target,
+                        cmd: target_cmd,
+                        secs,
+                    } => {
+                        let target_uid =
+                            resolve_cooldown_target(state, msg, chat_id.0, replied_user, target)
+                                .await?;
+                        let Some(uid) = sender_uid.filter(|&s| target_uid == Some(s)) else {
+                            send_html(
+                                bot,
+                                &state.metrics,
+                                chat_id,
+                                thread_id,
+                                Some(msg.id),
+                                "Настраивать кулдауны могут только администраторы чата. Вы можете изменить только свой личный кулдаун: <code>/cooldown self 60</code>",
+                            )
+                            .await?;
+                            return Ok(());
+                        };
+
+                        let floor = min_self_cooldown_secs(
+                            &state.cfg.cooldowns,
+                            &updated,
+                            uid,
+                            *target_cmd,
+                        );
+                        if *secs <= floor {
+                            let floor_label = if floor == 0 {
+                                "0 секунд".to_owned()
+                            } else {
+                                format_ru_duration(floor as i64)
+                            };
+                            send_html(
+                                bot,
+                                &state.metrics,
+                                chat_id,
+                                thread_id,
+                                Some(msg.id),
+                                &format!(
+                                    "Личный кулдаун не может быть ниже минимума чата/админа ({floor_label}). Чтобы вернуть стандарт после самоограничения, используйте <code>/cooldown reset self</code>."
+                                ),
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+
+                        let entry = updated.self_users.entry(uid).or_default();
+                        match target_cmd {
+                            Some(c) => {
+                                entry.commands.insert(c.metric_name().to_owned(), *secs);
+                            }
+                            None => {
+                                entry.default_secs = Some(*secs);
+                            }
+                        }
+                    }
+                    CooldownCommandAction::ResetTargetUser {
+                        target,
+                        cmd: target_cmd,
+                    } => {
+                        let target_uid =
+                            resolve_cooldown_target(state, msg, chat_id.0, replied_user, target)
+                                .await?;
+                        let Some(uid) = sender_uid.filter(|&s| target_uid == Some(s)) else {
+                            send_html(
+                                bot,
+                                &state.metrics,
+                                chat_id,
+                                thread_id,
+                                Some(msg.id),
+                                "Настраивать кулдауны могут только администраторы чата. Вы можете сбросить только свое самоограничение: <code>/cooldown reset self</code>",
+                            )
+                            .await?;
+                            return Ok(());
+                        };
+
+                        let removed = match target_cmd {
+                            Some(c) => {
+                                if let Some(entry) = updated.self_users.get_mut(&uid) {
+                                    let had = entry.commands.remove(c.metric_name()).is_some();
+                                    if entry.is_empty() {
+                                        updated.self_users.remove(&uid);
+                                    }
+                                    had
+                                } else {
+                                    false
+                                }
+                            }
+                            None => updated.self_users.remove(&uid).is_some(),
+                        };
+                        if !removed {
+                            send_html(
+                                bot,
+                                &state.metrics,
+                                chat_id,
+                                thread_id,
+                                Some(msg.id),
+                                "У вас нет активного самоограничения. Снимать лимиты чата или администратора могут только администраторы чата.",
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                    }
+                    _ => {
+                        send_html(
+                            bot,
+                            &state.metrics,
+                            chat_id,
+                            thread_id,
+                            Some(msg.id),
+                            "Настраивать кулдауны могут только администраторы чата. Вы можете изменить только свой личный кулдаун: <code>/cooldown self 60</code>",
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                }
+                db_cooldowns::set_chat_cooldowns(state.db.pool(), chat_id.0, &updated).await?;
+                state
+                    .chat_cooldowns
+                    .insert(chat_id.0, Arc::new(updated.clone()));
+                let labels = load_cooldown_user_labels(state, &updated).await?;
+                let text = format_cooldown_settings(&state.cfg.cooldowns, &updated, &labels, true);
+                send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), &text).await?;
+                return Ok(());
+            }
+
+            match edit_action {
+                CooldownCommandAction::SetUser(secs) => {
+                    updated.user_secs = Some(secs);
+                }
+                CooldownCommandAction::SetGlobal(secs) => {
+                    updated.global_secs = Some(secs);
+                }
+                CooldownCommandAction::SetCommand {
+                    cmd: target_cmd,
+                    user_secs,
+                    global_secs,
+                } => {
+                    let entry = updated
+                        .commands
+                        .entry(target_cmd.metric_name().to_owned())
+                        .or_insert_with(CommandCooldownOverride::default);
+                    entry.user_secs = Some(user_secs);
+                    if let Some(g) = global_secs {
+                        entry.global_secs = Some(g);
+                    }
+                }
+                CooldownCommandAction::SetTargetUser {
+                    target,
+                    cmd: target_cmd,
+                    secs,
+                } => {
+                    let Some(target_uid) =
+                        resolve_cooldown_target(state, msg, chat_id.0, replied_user, &target)
+                            .await?
+                    else {
+                        send_html(
+                            bot,
+                            &state.metrics,
+                            chat_id,
+                            thread_id,
+                            Some(msg.id),
+                            "Не удалось найти этого участника. Он должен написать хотя бы одно сообщение в чате, либо ответьте на его сообщение.",
+                        )
+                        .await?;
+                        return Ok(());
+                    };
+                    let entry = updated.users.entry(target_uid).or_default();
+                    match target_cmd {
+                        Some(c) => {
+                            entry.commands.insert(c.metric_name().to_owned(), secs);
+                        }
+                        None => {
+                            entry.default_secs = Some(secs);
+                        }
+                    }
+                }
+                CooldownCommandAction::ResetAll => {
+                    updated = Default::default();
+                }
+                CooldownCommandAction::ResetCommand(target_cmd) => {
+                    updated.commands.remove(target_cmd.metric_name());
+                }
+                CooldownCommandAction::ResetTargetUser {
+                    target,
+                    cmd: target_cmd,
+                } => {
+                    let Some(target_uid) =
+                        resolve_cooldown_target(state, msg, chat_id.0, replied_user, &target)
+                            .await?
+                    else {
+                        send_html(
+                            bot,
+                            &state.metrics,
+                            chat_id,
+                            thread_id,
+                            Some(msg.id),
+                            "Не удалось найти этого участника.",
+                        )
+                        .await?;
+                        return Ok(());
+                    };
+                    match target_cmd {
+                        Some(c) => {
+                            for map in [&mut updated.users, &mut updated.self_users] {
+                                if let Some(entry) = map.get_mut(&target_uid) {
+                                    entry.commands.remove(c.metric_name());
+                                    if entry.is_empty() {
+                                        map.remove(&target_uid);
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            updated.users.remove(&target_uid);
+                            updated.self_users.remove(&target_uid);
+                        }
+                    }
+                }
+                CooldownCommandAction::Show | CooldownCommandAction::InvalidUsage => {
+                    unreachable!()
+                }
+            }
+            db_cooldowns::set_chat_cooldowns(state.db.pool(), chat_id.0, &updated).await?;
+            state
+                .chat_cooldowns
+                .insert(chat_id.0, Arc::new(updated.clone()));
+            let labels = load_cooldown_user_labels(state, &updated).await?;
+            let text = format_cooldown_settings(&state.cfg.cooldowns, &updated, &labels, true);
+            send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), &text).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn resolve_cooldown_target(
+    state: &AppState,
+    msg: &Message,
+    chat_id: i64,
+    replied_user: Option<&teloxide::types::User>,
+    target: &CooldownTargetUser,
+) -> AppResult<Option<i64>> {
+    match target {
+        CooldownTargetUser::Sender => Ok(msg.from.as_ref().map(|u| u.id.0 as i64)),
+        CooldownTargetUser::Replied => Ok(replied_user.map(|u| u.id.0 as i64)),
+        CooldownTargetUser::Username(username) => {
+            if let Some(sender) = msg.from.as_ref()
+                && sender
+                    .username
+                    .as_deref()
+                    .is_some_and(|u| u.eq_ignore_ascii_case(username))
+            {
+                return Ok(Some(sender.id.0 as i64));
+            }
+            if let Some(replied) = replied_user
+                && replied
+                    .username
+                    .as_deref()
+                    .is_some_and(|u| u.eq_ignore_ascii_case(username))
+            {
+                return Ok(Some(replied.id.0 as i64));
+            }
+            Ok(
+                archive::find_user_by_username(state.db.pool(), chat_id, username)
+                    .await?
+                    .map(|u| u.user_id),
+            )
+        }
+    }
+}
+
+async fn load_cooldown_user_labels(
+    state: &AppState,
+    settings: &ChatCooldownSettings,
+) -> AppResult<std::collections::HashMap<i64, String>> {
+    if settings.users.is_empty() && settings.self_users.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let mut ids: Vec<i64> = settings
+        .users
+        .keys()
+        .chain(settings.self_users.keys())
+        .copied()
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let users = archive::get_users_map(state.db.pool(), &ids).await?;
+    Ok(users
+        .into_iter()
+        .map(|(uid, row)| (uid, row.mention_label()))
+        .collect())
 }
 
 async fn handle_me_command(bot: &AppBot, state: &AppState, msg: &Message) -> AppResult<()> {

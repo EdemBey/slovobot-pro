@@ -77,6 +77,21 @@ max_render_workers = 2
 # Minimum word length (in Unicode characters) for /top and lexicon counting
 min_word_len = 4
 
+[cooldowns]
+# Per-user cooldown per command in a chat (seconds; 0 disables; env: COMMAND_USER_COOLDOWN_SECS)
+user_secs = 10
+# Global (per-chat) cooldown per command across all users (seconds; 0 disables; env: COMMAND_GLOBAL_COOLDOWN_SECS)
+global_secs = 5
+# Auto-delete delay for in-chat cooldown notices (seconds; 0 disables auto-delete; env: COMMAND_COOLDOWN_NOTICE_DELETE_SECS)
+notice_delete_secs = 5
+# Optional per-command overrides by canonical command name (e.g. anek, ia, gif, gfi, sfi, sif, q, top):
+# [cooldowns.commands.anek]
+# user_secs = 15
+# global_secs = 5
+# [cooldowns.commands.gif]
+# user_secs = 20
+# global_secs = 10
+
 [messages]
 # Optional Telegram HTML overrides. Defaults are in src/message_defaults/.
 # group_help = "<b>Ваш текст</b>"

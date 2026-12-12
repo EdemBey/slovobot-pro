@@ -1,8 +1,11 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+use crate::bot::commands::BotCommand;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AppConfig {
@@ -26,6 +29,8 @@ pub struct AppConfig {
     pub messages: MessageConfig,
     #[serde(default)]
     pub analytics: AnalyticsConfig,
+    #[serde(default)]
+    pub cooldowns: CooldownsConfig,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -261,6 +266,190 @@ impl Default for AnalyticsConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CommandCooldownOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub global_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct UserCooldownOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub commands: HashMap<String, u64>,
+}
+
+impl UserCooldownOverride {
+    pub fn is_empty(&self) -> bool {
+        self.default_secs.is_none() && self.commands.is_empty()
+    }
+}
+
+/// Per-chat cooldown overrides persisted in `chats.command_cooldowns`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ChatCooldownSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub global_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub commands: HashMap<String, CommandCooldownOverride>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub users: HashMap<i64, UserCooldownOverride>,
+    /// Self-imposed limits set by users themselves; can never lower admin/chat limits
+    /// and can be reset back to admin/chat limits by the user via `/cooldown reset self`.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub self_users: HashMap<i64, UserCooldownOverride>,
+}
+
+impl ChatCooldownSettings {
+    pub fn is_empty(&self) -> bool {
+        self.user_secs.is_none()
+            && self.global_secs.is_none()
+            && self.commands.is_empty()
+            && self.users.is_empty()
+            && self.self_users.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct CooldownsConfig {
+    /// Per-user cooldown per command in a chat (seconds; 0 disables).
+    pub user_secs: u64,
+    /// Global (per-chat) cooldown per command across all users (seconds; 0 disables).
+    pub global_secs: u64,
+    /// Auto-delete delay for in-chat cooldown notices (seconds; 0 keeps notices).
+    pub notice_delete_secs: u64,
+    /// Optional per-command overrides keyed by canonical command name (e.g. "anek", "gif", "q").
+    pub commands: HashMap<String, CommandCooldownOverride>,
+}
+
+impl Default for CooldownsConfig {
+    fn default() -> Self {
+        Self {
+            user_secs: default_command_user_cooldown_secs(),
+            global_secs: default_command_global_cooldown_secs(),
+            notice_delete_secs: default_command_cooldown_notice_delete_secs(),
+            commands: HashMap::new(),
+        }
+    }
+}
+
+impl CooldownsConfig {
+    pub fn effective_defaults(&self, chat: Option<&ChatCooldownSettings>) -> (u64, u64) {
+        let user = chat.and_then(|c| c.user_secs).unwrap_or(self.user_secs);
+        let global = chat.and_then(|c| c.global_secs).unwrap_or(self.global_secs);
+        (user, global)
+    }
+
+    pub fn limits_for(&self, cmd: BotCommand) -> (u64, u64) {
+        self.limits_for_chat(cmd, None)
+    }
+
+    pub fn limits_for_chat(
+        &self,
+        cmd: BotCommand,
+        chat: Option<&ChatCooldownSettings>,
+    ) -> (u64, u64) {
+        self.limits_for_user(cmd, chat, None)
+    }
+
+    pub fn limits_for_user(
+        &self,
+        cmd: BotCommand,
+        chat: Option<&ChatCooldownSettings>,
+        user_id: Option<i64>,
+    ) -> (u64, u64) {
+        let (mut user, global) = self.admin_limits_for_user(cmd, chat, user_id);
+
+        // Apply self-imposed limit on top without ever lowering admin/chat limits.
+        if let Some(uid) = user_id
+            && let Some(self_ov) = chat.and_then(|c| c.self_users.get(&uid))
+        {
+            let self_secs = lookup_user_override(self_ov, cmd);
+            if let Some(secs) = self_secs {
+                user = user.max(secs);
+            }
+        }
+
+        (user, global)
+    }
+
+    /// Effective `(user_secs, global_secs)` from config + chat + admin per-user overrides,
+    /// ignoring any self-imposed limit in `chat.self_users`.
+    pub fn admin_limits_for_user(
+        &self,
+        cmd: BotCommand,
+        chat: Option<&ChatCooldownSettings>,
+        user_id: Option<i64>,
+    ) -> (u64, u64) {
+        let (default_user, default_global) = self.effective_defaults(chat);
+        let (base_user, base_global) = if cmd == BotCommand::AiAnek {
+            // /ia already enforces per-user cooldown via llm.user_cooldown_secs.
+            (0, default_global)
+        } else if cmd.has_default_cooldown() {
+            (default_user, default_global)
+        } else {
+            (0, 0)
+        };
+
+        fn lookup_cmd(
+            map: &HashMap<String, CommandCooldownOverride>,
+            cmd: BotCommand,
+        ) -> Option<&CommandCooldownOverride> {
+            map.get(cmd.metric_name()).or_else(|| {
+                let key = cmd.cooldown_key();
+                (key != cmd).then(|| map.get(key.metric_name())).flatten()
+            })
+        }
+
+        let cfg_ov = lookup_cmd(&self.commands, cmd);
+        let chat_ov = chat.and_then(|c| lookup_cmd(&c.commands, cmd));
+
+        let mut user = chat_ov
+            .and_then(|o| o.user_secs)
+            .or_else(|| cfg_ov.and_then(|o| o.user_secs))
+            .unwrap_or(base_user);
+        let mut global = chat_ov
+            .and_then(|o| o.global_secs)
+            .or_else(|| cfg_ov.and_then(|o| o.global_secs))
+            .unwrap_or(base_global);
+
+        // Per-target-user override set by chat admins (applies to any user, including admins).
+        // If an admin gives a user a lower explicit limit than the chat global cooldown
+        // (including `0`), that user's explicit limit takes precedence over `global`.
+        if let Some(uid) = user_id
+            && let Some(u_ov) = chat.and_then(|c| c.users.get(&uid))
+            && let Some(secs) = lookup_user_override(u_ov, cmd)
+        {
+            user = secs;
+            global = global.min(secs);
+        }
+
+        (user, global)
+    }
+
+    pub fn max_cooldown_secs(&self) -> u64 {
+        let mut max_secs = self.user_secs.max(self.global_secs);
+        for ov in self.commands.values() {
+            if let Some(u) = ov.user_secs {
+                max_secs = max_secs.max(u);
+            }
+            if let Some(g) = ov.global_secs {
+                max_secs = max_secs.max(g);
+            }
+        }
+        max_secs
+    }
+}
+
 impl AppConfig {
     pub fn load() -> Result<Self> {
         let mut cfg = if let Some(path) = std::env::var_os("CONFIG_PATH") {
@@ -322,6 +511,21 @@ impl AppConfig {
         if let Some(v) = non_empty_env("LLM_MODEL") {
             self.llm.model = v;
         }
+        if let Some(v) =
+            non_empty_env("COMMAND_USER_COOLDOWN_SECS").and_then(|s| s.parse::<u64>().ok())
+        {
+            self.cooldowns.user_secs = v;
+        }
+        if let Some(v) =
+            non_empty_env("COMMAND_GLOBAL_COOLDOWN_SECS").and_then(|s| s.parse::<u64>().ok())
+        {
+            self.cooldowns.global_secs = v;
+        }
+        if let Some(v) =
+            non_empty_env("COMMAND_COOLDOWN_NOTICE_DELETE_SECS").and_then(|s| s.parse::<u64>().ok())
+        {
+            self.cooldowns.notice_delete_secs = v;
+        }
     }
 
     pub fn validate_for_runtime(&self) -> Result<()> {
@@ -354,8 +558,39 @@ impl AppConfig {
                 && (1.0..=4.0).contains(&self.quotes.default_scale),
             "quotes.default_scale must be in 1.0..=4.0"
         );
+        anyhow::ensure!(
+            self.cooldowns.user_secs <= 86_400 && self.cooldowns.global_secs <= 86_400,
+            "cooldowns.user_secs and cooldowns.global_secs must be in 0..=86400"
+        );
+        anyhow::ensure!(
+            self.cooldowns.notice_delete_secs <= 60,
+            "cooldowns.notice_delete_secs must be in 0..=60"
+        );
+        for (cmd, ov) in &self.cooldowns.commands {
+            anyhow::ensure!(
+                ov.user_secs.unwrap_or(0) <= 86_400 && ov.global_secs.unwrap_or(0) <= 86_400,
+                "cooldown override for {cmd:?} must be in 0..=86400"
+            );
+        }
         Ok(())
     }
+}
+
+fn lookup_user_override(u_ov: &UserCooldownOverride, cmd: BotCommand) -> Option<u64> {
+    u_ov.commands
+        .get(cmd.metric_name())
+        .copied()
+        .or_else(|| {
+            let key = cmd.cooldown_key();
+            (key != cmd)
+                .then(|| u_ov.commands.get(key.metric_name()).copied())
+                .flatten()
+        })
+        .or_else(|| {
+            cmd.has_default_cooldown()
+                .then_some(u_ov.default_secs)
+                .flatten()
+        })
 }
 
 fn non_empty_env(key: &str) -> Option<String> {
@@ -436,6 +671,15 @@ fn default_render_workers() -> usize {
 }
 fn default_min_word_len() -> usize {
     4
+}
+fn default_command_user_cooldown_secs() -> u64 {
+    10
+}
+fn default_command_global_cooldown_secs() -> u64 {
+    5
+}
+fn default_command_cooldown_notice_delete_secs() -> u64 {
+    5
 }
 
 #[derive(Debug, Clone, Deserialize)]

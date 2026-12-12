@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod cooldowns;
 mod gif_cleanup;
 pub mod handlers;
 pub mod quote_handler;
@@ -16,7 +17,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ChatCooldownSettings};
 use crate::db::Database;
 use crate::db::rep::ChatRepTriggers;
 use crate::features::jokes::AnekSearchEntry;
@@ -58,6 +59,7 @@ pub struct AppState {
     pub anekdot_base_url: Arc<str>,
     pub anek_searches: SyncCache<String, Arc<AnekSearchEntry>>,
     pub llm_cooldowns: SyncCache<i64, Instant>,
+    pub command_cooldowns: cooldowns::CommandCooldowns,
     pub dm_forward_batches: Arc<DashMap<(i64, i64), quote_handler::PendingForwardBatch>>,
     pub tasks: TaskTracker,
     pub shutdown: CancellationToken,
@@ -66,6 +68,7 @@ pub struct AppState {
     pub known_chats: SyncCache<i64, ChatMeta>,
     pub known_users: SyncCache<i64, UserMeta>,
     pub rep_triggers: SyncCache<i64, Arc<ChatRepTriggers>>,
+    pub chat_cooldowns: SyncCache<i64, Arc<ChatCooldownSettings>>,
     pub rating_enabled: SyncCache<i64, bool>,
     pub gif_enabled: SyncCache<i64, bool>,
     pub gif_cleanup: GifCleanup,

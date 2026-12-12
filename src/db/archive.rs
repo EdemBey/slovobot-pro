@@ -637,6 +637,33 @@ pub async fn get_users_map(pool: &PgPool, user_ids: &[i64]) -> AppResult<HashMap
     Ok(rows.into_iter().map(|u| (u.user_id, u)).collect())
 }
 
+pub async fn find_user_by_username(
+    pool: &PgPool,
+    chat_id: i64,
+    username: &str,
+) -> AppResult<Option<UserRow>> {
+    let clean = username.trim().trim_start_matches('@');
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    let row = sqlx::query_as::<_, UserRow>(
+        r#"
+        SELECT u.user_id, u.username, u.first_name, u.last_name, u.is_bot
+        FROM users u
+        LEFT JOIN chat_members cm
+          ON cm.user_id = u.user_id AND cm.chat_id = $1
+        WHERE LOWER(u.username) = LOWER($2)
+        ORDER BY (cm.user_id IS NOT NULL) DESC, u.updated_at DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(chat_id)
+    .bind(clean)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
 pub async fn get_chat_title(pool: &PgPool, chat_id: i64) -> AppResult<Option<String>> {
     let title =
         sqlx::query_scalar::<_, Option<String>>("SELECT title FROM chats WHERE chat_id = $1")
@@ -693,12 +720,12 @@ pub async fn migrate_chat_id(
         r#"
         INSERT INTO chats (
             chat_id, chat_type, title, username, is_forum,
-            rating_enabled, gif_enabled, nofuck_hardcore, custom_rep_triggers, created_at, updated_at,
+            rating_enabled, gif_enabled, nofuck_hardcore, custom_rep_triggers, command_cooldowns, created_at, updated_at,
             bot_status, bot_is_admin, bot_status_updated_at,
             release_notifications, release_notification_version
         )
         SELECT $2, 'supergroup', title, username, is_forum,
-               rating_enabled, gif_enabled, nofuck_hardcore, custom_rep_triggers, created_at, NOW(),
+               rating_enabled, gif_enabled, nofuck_hardcore, custom_rep_triggers, command_cooldowns, created_at, NOW(),
                bot_status, bot_is_admin, bot_status_updated_at,
                release_notifications, release_notification_version
         FROM chats
@@ -711,6 +738,7 @@ pub async fn migrate_chat_id(
             gif_enabled = EXCLUDED.gif_enabled,
             nofuck_hardcore = EXCLUDED.nofuck_hardcore,
             custom_rep_triggers = chats.custom_rep_triggers OR EXCLUDED.custom_rep_triggers,
+            command_cooldowns = COALESCE(chats.command_cooldowns, EXCLUDED.command_cooldowns),
             bot_status = CASE WHEN chats.bot_status_updated_at IS NULL
                               THEN EXCLUDED.bot_status ELSE chats.bot_status END,
             bot_is_admin = CASE WHEN chats.bot_status_updated_at IS NULL

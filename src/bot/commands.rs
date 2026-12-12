@@ -1,7 +1,7 @@
 use crate::db::quotes::QuoteSettings;
 use crate::render::{QuoteBackdrop, QuoteBubbleStyle};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
 pub enum BotCommand {
     Start,
@@ -35,10 +35,11 @@ pub enum BotCommand {
     Changelog,
     ChangelogPost,
     ChangelogStatus,
+    Cooldown,
 }
 
 impl BotCommand {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::Start,
         Self::Help,
         Self::Commands,
@@ -70,6 +71,7 @@ impl BotCommand {
         Self::Changelog,
         Self::ChangelogPost,
         Self::ChangelogStatus,
+        Self::Cooldown,
     ];
 
     pub fn metric_name(&self) -> &'static str {
@@ -105,7 +107,104 @@ impl BotCommand {
             Self::QuotePosition => "qpos",
             Self::QuoteTop => "qtop",
             Self::QuoteSettings => "qsettings",
+            Self::Cooldown => "cooldown",
         }
+    }
+
+    /// Parse a command token (with or without leading `/`, ASCII or Cyrillic alias).
+    pub fn parse_name(raw: &str) -> Option<Self> {
+        let lower = raw.trim().trim_start_matches('/').to_lowercase();
+        let kind = match lower.as_str() {
+            "start" => Self::Start,
+            "help" => Self::Help,
+            "service" => Self::Service,
+            "changelog" => Self::Changelog,
+            "changelog_post" => Self::ChangelogPost,
+            "changelog_status" => Self::ChangelogStatus,
+            "commands" => Self::Commands,
+            "stat" => Self::Stat,
+            "me" => Self::Me,
+            "top" => Self::Top,
+            "toxic" => Self::Toxic,
+            "nofuck_challenge" => Self::NofuckChallenge,
+            "nofuck_hardcore" => Self::NofuckHardcore,
+            "rating" => Self::Rating,
+            "rating_commands" => Self::RatingCommands,
+            "rating_switch" => Self::RatingSwitch,
+            "rating_mute" => Self::RatingMute,
+            "anek" | "anekdot" | "анек" | "анекдот" => Self::Anek,
+            "ia" | "ianek" | "iianek" | "iianekdot" | "иа" | "ианек" | "иианек" | "иианекдот" => {
+                Self::AiAnek
+            }
+            "gif" => Self::Gif,
+            "gfi" => Self::Gfi,
+            "gif_off" => Self::GifOff,
+            "sfi" => Self::Sfi,
+            "sif" => Self::Sif,
+            "q" => Self::Quote,
+            "qs" => Self::QuoteSave,
+            "qd" => Self::QuoteDelete,
+            "qpack" => Self::QuotePack,
+            "qpos" => Self::QuotePosition,
+            "qtop" | "stickertop" | "top_stickers" => Self::QuoteTop,
+            "qsettings" => Self::QuoteSettings,
+            "cooldown" | "cd" | "кулдаун" => Self::Cooldown,
+            _ => return None,
+        };
+        Some(kind)
+    }
+
+    /// Canonical cooldown bucket key so aliases and media pairs share cooldowns
+    /// (`/commands` -> `/help`, `/gfi` -> `/gif`, `/sif` -> `/sfi`).
+    pub fn cooldown_key(self) -> Self {
+        match self {
+            Self::Commands => Self::Help,
+            Self::Gfi => Self::Gif,
+            Self::Sif => Self::Sfi,
+            other => other,
+        }
+    }
+
+    /// Whether default command cooldowns apply unless overridden in `[cooldowns.commands]`.
+    pub fn has_default_cooldown(self) -> bool {
+        matches!(
+            self,
+            Self::Help
+                | Self::Commands
+                | Self::Service
+                | Self::Changelog
+                | Self::Stat
+                | Self::Me
+                | Self::Top
+                | Self::Toxic
+                | Self::NofuckChallenge
+                | Self::Rating
+                | Self::RatingCommands
+                | Self::Anek
+                | Self::AiAnek
+                | Self::Gif
+                | Self::Gfi
+                | Self::Sfi
+                | Self::Sif
+                | Self::Quote
+                | Self::QuoteTop
+                | Self::Cooldown
+        )
+    }
+
+    /// Group-only commands that silently ignore DM invocations.
+    pub fn is_silently_ignored_in_dm(self) -> bool {
+        matches!(
+            self,
+            Self::Gif
+                | Self::Gfi
+                | Self::GifOff
+                | Self::Sfi
+                | Self::Sif
+                | Self::RatingSwitch
+                | Self::RatingMute
+                | Self::NofuckHardcore
+        )
     }
 }
 
@@ -140,43 +239,7 @@ pub fn parse_command(text: &str, bot_username: &str) -> Option<ParsedCommand> {
         return None;
     }
 
-    let cmd = cmd_raw.to_lowercase();
-    let kind = match cmd.as_str() {
-        "start" => BotCommand::Start,
-        "help" => BotCommand::Help,
-        "service" => BotCommand::Service,
-        "changelog" => BotCommand::Changelog,
-        "changelog_post" => BotCommand::ChangelogPost,
-        "changelog_status" => BotCommand::ChangelogStatus,
-        "commands" => BotCommand::Commands,
-        "stat" => BotCommand::Stat,
-        "me" => BotCommand::Me,
-        "top" => BotCommand::Top,
-        "toxic" => BotCommand::Toxic,
-        "nofuck_challenge" => BotCommand::NofuckChallenge,
-        "nofuck_hardcore" => BotCommand::NofuckHardcore,
-        "rating" => BotCommand::Rating,
-        "rating_commands" => BotCommand::RatingCommands,
-        "rating_switch" => BotCommand::RatingSwitch,
-        "rating_mute" => BotCommand::RatingMute,
-        "anek" | "anekdot" | "анек" | "анекдот" => BotCommand::Anek,
-        "ia" | "ianek" | "iianek" | "iianekdot" | "иа" | "ианек" | "иианек" | "иианекдот" => {
-            BotCommand::AiAnek
-        }
-        "gif" => BotCommand::Gif,
-        "gfi" => BotCommand::Gfi,
-        "gif_off" => BotCommand::GifOff,
-        "sfi" => BotCommand::Sfi,
-        "sif" => BotCommand::Sif,
-        "q" => BotCommand::Quote,
-        "qs" => BotCommand::QuoteSave,
-        "qd" => BotCommand::QuoteDelete,
-        "qpack" => BotCommand::QuotePack,
-        "qpos" => BotCommand::QuotePosition,
-        "qtop" | "stickertop" | "top_stickers" => BotCommand::QuoteTop,
-        "qsettings" => BotCommand::QuoteSettings,
-        _ => return None,
-    };
+    let kind = BotCommand::parse_name(cmd_raw)?;
 
     Some(ParsedCommand { kind, args })
 }

@@ -1564,6 +1564,7 @@ async fn full_postgres_integration_suite() {
 
 fn test_bot_state(db: &Database) -> (AppBot, AppState) {
     let cfg = Arc::new(AppConfig::default());
+    let command_cooldowns = slovobot_pro::bot::cooldowns::CommandCooldowns::new(&cfg.cooldowns);
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let bot = Bot::with_client("test-token", http.clone())
         .set_api_url("http://localhost:0".parse().unwrap())
@@ -1585,6 +1586,7 @@ fn test_bot_state(db: &Database) -> (AppBot, AppState) {
         anekdot_base_url: slovobot_pro::features::jokes::ANEKDOT_BASE_URL.into(),
         anek_searches: slovobot_pro::features::jokes::anek_search_cache(),
         llm_cooldowns: Cache::new(10),
+        command_cooldowns,
         dm_forward_batches: Default::default(),
         tasks: Default::default(),
         shutdown: Default::default(),
@@ -1593,6 +1595,7 @@ fn test_bot_state(db: &Database) -> (AppBot, AppState) {
         known_chats: Cache::new(10),
         known_users: Cache::new(10),
         rep_triggers: Cache::new(10),
+        chat_cooldowns: Cache::new(10),
         rating_enabled: Cache::new(10),
         gif_enabled: Cache::new(10),
         gif_cleanup: Default::default(),

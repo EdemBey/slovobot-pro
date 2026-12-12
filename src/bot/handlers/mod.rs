@@ -19,6 +19,8 @@ use crate::bot::quote_handler::{
 };
 use crate::bot::telegram::{chat_type_str, is_forum_chat};
 use crate::bot::{AppBot, AppState};
+use crate::config::ChatCooldownSettings;
+use crate::db::cooldowns as db_cooldowns;
 use crate::db::media_pool;
 use crate::db::rep::{self, ChatRepTriggers};
 use crate::error::AppResult;
@@ -128,6 +130,18 @@ async fn get_cached_gif_enabled(state: &AppState, chat_id: i64) -> AppResult<boo
     let enabled = media_pool::is_gif_enabled(state.db.pool(), chat_id).await?;
     state.gif_enabled.insert(chat_id, enabled);
     Ok(enabled)
+}
+
+async fn get_cached_chat_cooldowns(
+    state: &AppState,
+    chat_id: i64,
+) -> AppResult<Arc<ChatCooldownSettings>> {
+    if let Some(cached) = state.chat_cooldowns.get(&chat_id) {
+        return Ok(cached);
+    }
+    let loaded = Arc::new(db_cooldowns::get_chat_cooldowns(state.db.pool(), chat_id).await?);
+    state.chat_cooldowns.insert(chat_id, Arc::clone(&loaded));
+    Ok(loaded)
 }
 
 fn user_display_name(u: &teloxide::types::User) -> String {
