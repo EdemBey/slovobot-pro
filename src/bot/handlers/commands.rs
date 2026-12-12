@@ -1063,23 +1063,15 @@ async fn handle_cooldown_rejection(
     let thread_id = msg.thread_id;
     match rejection.action {
         CooldownNoticeAction::ChatAutoDelete => {
-            // A plain name, not a mention, so the notice pings nobody; ＠ keeps an @handle
-            // inside a display name from turning into one.
+            // A standalone message with a plain name, neither a reply nor a mention, so the
+            // notice pings nobody; ＠ keeps an @handle inside a display name from turning into one.
             let user_label = msg
                 .from
                 .as_ref()
                 .map(|u| user_display_name(u).replace('@', "＠"))
                 .unwrap_or_else(|| "Участник".to_owned());
             let reply = format_chat_cooldown_notice(&user_label, cmd, rejection.hit);
-            let sent = send_html(
-                bot,
-                &state.metrics,
-                chat_id,
-                thread_id,
-                Some(msg.id),
-                &reply,
-            )
-            .await?;
+            let sent = send_html(bot, &state.metrics, chat_id, thread_id, None, &reply).await?;
             let remaining_secs = match rejection.hit {
                 crate::bot::cooldowns::CooldownHit::User { remaining_secs }
                 | crate::bot::cooldowns::CooldownHit::Global { remaining_secs } => remaining_secs,

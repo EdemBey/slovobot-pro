@@ -2419,6 +2419,10 @@ async fn command_cooldowns_enforce_per_user_and_global_limits() {
         .expect("chat cooldown reply");
     assert_eq!(user_cd.fields["chat_id"], json!(GROUP));
     assert!(
+        user_cd.fields.get("reply_parameters").is_none(),
+        "the notice must not reply to the command"
+    );
+    assert!(
         user_cd.fields["text"]
             .as_str()
             .unwrap()
@@ -2459,6 +2463,7 @@ async fn command_cooldowns_enforce_per_user_and_global_limits() {
         .filter(|r| r.method.eq_ignore_ascii_case("sendMessage"))
         .collect();
     assert_eq!(global_sends.len(), 1, "no duplicate global notices in chat");
+    assert!(global_sends[0].fields.get("reply_parameters").is_none());
     assert!(
         global_sends[0].fields["text"]
             .as_str()

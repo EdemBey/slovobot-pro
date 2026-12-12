@@ -19,8 +19,8 @@ pub enum CooldownHit {
 /// How to inform the user when a command is blocked by cooldown without spamming the chat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CooldownNoticeAction {
-    /// Post one short notice in the chat naming the user (without a mention) and auto-delete it
-    /// after a few seconds.
+    /// Post one short standalone notice in the chat (not a reply) naming the user without a
+    /// mention, and auto-delete it after a few seconds.
     ChatAutoDelete,
     /// Already told in this cooldown window (or an identical global notice is already visible in
     /// chat): ignore the command without replying anywhere.
