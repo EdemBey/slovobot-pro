@@ -51,6 +51,34 @@ fn image_document_hint(name: &str, mime: Option<&str>) -> bool {
     }
 }
 
+/// Any picture sent as a file, decodable or not. Its Telegram thumbnail and its own
+/// content both show the same image, so a rendered preview already represents it.
+fn is_image_file(name: &str, mime: Option<&str>) -> bool {
+    match mime {
+        Some(mime) if mime.starts_with("image/") => true,
+        None | Some("application/octet-stream") => Path::new(name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "jpg"
+                        | "jpeg"
+                        | "png"
+                        | "webp"
+                        | "gif"
+                        | "bmp"
+                        | "heic"
+                        | "heif"
+                        | "avif"
+                        | "tif"
+                        | "tiff"
+                )
+            }),
+        _ => false,
+    }
+}
+
 type PreviewFile = (String, Option<usize>);
 
 fn preview_file(
@@ -843,11 +871,9 @@ pub(super) async fn hydrate_bubbles(
             None
         };
 
-        // An image file is already rendered as embedded media; its document card
-        // (name + extension badge) would only duplicate the picture. The card stays
-        // when no media was rendered (media off, decode failure, or a non-image
-        // file) and when the card carries its own thumbnail: that thumbnail is the
-        // rendered preview, so the card still adds the filename beside it.
+        // A picture sent as a file is already rendered as embedded media (from its
+        // Telegram thumbnail or its own content); the document card below it would
+        // only repeat the picture. Other files keep their card next to a thumbnail.
         if document_card_duplicates_media(media_rgba.is_some(), special.as_ref()) {
             special = None;
         }
@@ -920,15 +946,13 @@ pub(super) async fn hydrate_bubbles(
     bubbles
 }
 
-/// A document card next to successfully rendered image media is pure duplication:
-/// the picture already shows the file content, while the card would repeat the
-/// filename and extension badge right beside it. That holds only when the rendered
-/// media IS the document itself — an image document without a Telegram thumbnail.
-/// A card carrying `thumbnail_file_id` gets that thumbnail rendered as a small
-/// preview beside it, so the card still contributes the filename and metadata and
-/// must stay. Returns true when the card should be dropped; it must stay whenever
-/// no media was rendered, because then the card is the file's only representation
-/// in the quote.
+/// The painter draws a rendered preview as a large media block above the special
+/// card, and the document card never draws a thumbnail itself. For a picture sent
+/// as a file that preview already is the picture (its Telegram thumbnail or the
+/// decoded file), so the card below would duplicate it. Returns true when the card
+/// should be dropped. Non-image files (PDF, video, archives) keep the card next to
+/// their thumbnail because it names the file and its type, and every card stays when
+/// no media was rendered, since it is then the file's only representation.
 pub(super) fn document_card_duplicates_media(
     media_rendered: bool,
     special: Option<&QuoteSpecialCard>,
@@ -936,10 +960,8 @@ pub(super) fn document_card_duplicates_media(
     media_rendered
         && matches!(
             special,
-            Some(QuoteSpecialCard::Document {
-                thumbnail_file_id: None,
-                ..
-            })
+            Some(QuoteSpecialCard::Document { file_name, mime, .. })
+                if is_image_file(file_name, mime.as_deref())
         )
 }
 

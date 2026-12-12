@@ -115,30 +115,48 @@ fn image_document_card_does_not_duplicate_rendered_media() {
     use super::render::document_card_duplicates_media;
     use crate::render::QuoteSpecialCard;
 
-    let image_doc = |thumbnail: Option<&str>| {
+    let doc = |name: &str, mime: Option<&str>, thumbnail: Option<&str>| {
         Some(QuoteSpecialCard::Document {
-            file_name: "photo.jpg".to_owned(),
+            file_name: name.to_owned(),
             size_bytes: 204_800,
-            mime: Some("image/jpeg".to_owned()),
+            mime: mime.map(str::to_owned),
             thumbnail_file_id: thumbnail.map(str::to_owned),
         })
     };
 
-    // Rendered image already shows the file content; the card would duplicate it.
-    assert!(document_card_duplicates_media(
-        true,
-        image_doc(None).as_ref()
-    ));
-    // With its own thumbnail the rendered media is a small preview beside the card,
-    // which still carries the filename and metadata — not a duplicate.
-    assert!(!document_card_duplicates_media(
-        true,
-        image_doc(Some("thumb_123")).as_ref()
-    ));
+    // A picture sent as a file renders as media whether it came from the Telegram
+    // thumbnail (the usual case) or from the file itself; the card would repeat it.
+    for card in [
+        doc("photo.jpg", Some("image/jpeg"), Some("thumb_123")),
+        doc("photo.jpg", Some("image/jpeg"), None),
+        doc("IMG_0042.HEIC", Some("image/heic"), Some("thumb_124")),
+        doc(
+            "scan.png",
+            Some("application/octet-stream"),
+            Some("thumb_125"),
+        ),
+        doc("scan.webp", None, None),
+    ] {
+        assert!(
+            document_card_duplicates_media(true, card.as_ref()),
+            "{card:?}"
+        );
+    }
+    // Other files keep the card next to their thumbnail: it names the file and type.
+    for card in [
+        doc("report.pdf", Some("application/pdf"), Some("thumb_126")),
+        doc("clip.mp4", Some("video/mp4"), Some("thumb_127")),
+        doc("photo.jpg.zip", Some("application/zip"), Some("thumb_128")),
+    ] {
+        assert!(
+            !document_card_duplicates_media(true, card.as_ref()),
+            "{card:?}"
+        );
+    }
     // Without rendered media the card is the file's only representation.
     assert!(!document_card_duplicates_media(
         false,
-        image_doc(None).as_ref()
+        doc("photo.jpg", Some("image/jpeg"), Some("thumb_123")).as_ref()
     ));
     // Other special cards are never suppressed by rendered media.
     let voice = Some(QuoteSpecialCard::Voice {
