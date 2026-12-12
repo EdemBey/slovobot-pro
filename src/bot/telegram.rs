@@ -7,14 +7,16 @@ use teloxide::payloads::{
 };
 use teloxide::prelude::*;
 use teloxide::types::{
-    ChatAction, ChatKind, ChatMemberKind, InputFile, LinkPreviewOptions, MessageEntity,
+    Chat, ChatAction, ChatKind, ChatMemberKind, InputFile, LinkPreviewOptions, MessageEntity,
     MessageEntityKind, MessageId, ParseMode, PollType, ReplyParameters, ThreadId,
 };
 use tracing::{debug, warn};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::bot::{AppBot, AppState};
 use crate::db::archive;
 use crate::error::AppResult;
+use crate::features::text::escape_html;
 use crate::observability::Metrics;
 use crate::render::{PollOptionCard, QuoteEntity, QuoteEntityKind, QuoteSpecialCard};
 
@@ -112,12 +114,61 @@ impl EventNotice {
     }
 }
 
+/// Longest excerpt of the rated post quoted in a reputation notice.
+const RATING_QUOTE_MAX_GRAPHEMES: usize = 200;
+const RATING_QUOTE_MAX_LINES: usize = 4;
+
+/// Quote the start of the rated post as plain text, without carrying over Telegram
+/// entities or turning a username in the post into another notification, then link
+/// to the post when Telegram can open it by URL. Media without a caption gets only
+/// the link.
+pub(super) fn append_rating_context(
+    html: &mut String,
+    chat: &Chat,
+    message_id: MessageId,
+    text: Option<&str>,
+) {
+    if let Some(text) = text.map(str::trim).filter(|s| !s.is_empty()) {
+        // Cut on grapheme boundaries before escaping so emoji and entities stay whole.
+        let text = text.replace('@', "＠");
+        let mut excerpt = String::new();
+        let mut lines = 1;
+        let mut cut = false;
+        for (count, grapheme) in text.graphemes(true).enumerate() {
+            let line_break = matches!(grapheme, "\n" | "\r\n");
+            if count == RATING_QUOTE_MAX_GRAPHEMES
+                || (line_break && lines == RATING_QUOTE_MAX_LINES)
+            {
+                cut = true;
+                break;
+            }
+            lines += usize::from(line_break);
+            excerpt.push_str(grapheme);
+        }
+        html.push_str("\n<blockquote>");
+        html.push_str(&escape_html(excerpt.trim_end()));
+        if cut {
+            html.push('…');
+        }
+        html.push_str("</blockquote>");
+    }
+    if message_id.0 > 0
+        && chat.is_supergroup()
+        && let Some(url) = Message::url_of(chat.id, chat.username(), message_id)
+    {
+        html.push_str(&format!(
+            "\n<a href=\"{}\">к сообщению</a>",
+            escape_html(url.as_str())
+        ));
+    }
+}
+
 pub async fn send_event_notice(
     bot: &AppBot,
     state: &AppState,
     chat_id: ChatId,
     thread_id: Option<ThreadId>,
-    reply_to: MessageId,
+    reply_to: impl Into<Option<MessageId>>,
     kind: EventNotice,
     text: &str,
 ) -> AppResult<()> {
@@ -126,7 +177,7 @@ pub async fn send_event_notice(
         &state.metrics,
         chat_id,
         thread_id,
-        Some(reply_to),
+        reply_to.into(),
         text,
         false,
     )
@@ -988,6 +1039,72 @@ pub fn extract_media_info(msg: &Message) -> (&'static str, Option<String>, Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rating_context_links_only_to_addressable_messages() {
+        let public: Chat = serde_json::from_value(serde_json::json!({
+            "id": -1001234567183_i64, "type": "supergroup", "username": "sample_chat"
+        }))
+        .unwrap();
+        let mut notice = "Оценка".to_owned();
+        append_rating_context(&mut notice, &public, MessageId(37), Some("  \n"));
+        assert_eq!(
+            notice,
+            "Оценка\n<a href=\"https://t.me/sample_chat/37\">к сообщению</a>"
+        );
+
+        let group: Chat = serde_json::from_value(serde_json::json!({
+            "id": -123456, "type": "group", "title": "Группа"
+        }))
+        .unwrap();
+        for (chat, id) in [(&group, 37), (&public, 0)] {
+            let mut notice = "Оценка".to_owned();
+            append_rating_context(&mut notice, chat, MessageId(id), None);
+            assert_eq!(notice, "Оценка");
+        }
+
+        let mut notice = "Оценка".to_owned();
+        append_rating_context(
+            &mut notice,
+            &public,
+            MessageId(37),
+            Some(" Пост для @name "),
+        );
+        assert_eq!(
+            notice,
+            "Оценка\n<blockquote>Пост для ＠name</blockquote>\n<a href=\"https://t.me/sample_chat/37\">к сообщению</a>"
+        );
+    }
+
+    #[test]
+    fn long_rating_context_is_cut_without_splitting_emoji_or_entities() {
+        let chat: Chat = serde_json::from_value(serde_json::json!({
+            "id": -123456, "type": "group", "title": "Группа"
+        }))
+        .unwrap();
+        let mut notice = "Оценка".to_owned();
+        let text = "👩‍💻&".repeat(800);
+        append_rating_context(&mut notice, &chat, MessageId(37), Some(&text));
+        let excerpt = notice
+            .strip_prefix("Оценка\n<blockquote>")
+            .unwrap()
+            .strip_suffix("…</blockquote>")
+            .unwrap();
+        assert_eq!(excerpt, "👩‍💻&amp;".repeat(100));
+
+        let mut notice = "Оценка".to_owned();
+        append_rating_context(
+            &mut notice,
+            &chat,
+            MessageId(37),
+            Some("1\n2\r\n3\n4\n5\n6"),
+        );
+        assert_eq!(notice, "Оценка\n<blockquote>1\n2\r\n3\n4…</blockquote>");
+
+        let mut notice = "Оценка".to_owned();
+        append_rating_context(&mut notice, &chat, MessageId(37), Some("1\n2\n3\n4"));
+        assert_eq!(notice, "Оценка\n<blockquote>1\n2\n3\n4</blockquote>");
+    }
 
     #[test]
     fn splits_long_html_on_line_boundaries_within_utf16_limit() {

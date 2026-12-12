@@ -1014,6 +1014,95 @@ async fn multi_point_reputation_charges_the_giver_and_replaces_notices_in_its_to
 }
 
 #[tokio::test]
+async fn successful_votes_quote_or_link_the_rated_post_without_pinging_the_voter() {
+    const GROUP: i64 = -1001234567183;
+    const TARGET: i64 = 880083;
+    const VOTER: i64 = 880084;
+    let Some(ctx) = TestContext::new(&[GROUP], &[TARGET, VOTER]).await else {
+        return;
+    };
+    let text = message(
+        GROUP,
+        101,
+        TARGET,
+        "Привет, @voter_name!\n<b>Тест</b> & текст",
+    );
+    let photo = |id| {
+        let mut msg = message(GROUP, id, TARGET, "");
+        msg.as_object_mut().unwrap().remove("text");
+        msg["photo"] =
+            json!([{"file_id": "file", "file_unique_id": "unique", "width": 100, "height": 100}]);
+        msg
+    };
+    let mut captioned = photo(102);
+    captioned["caption"] = json!("Подпись <фото>");
+    let mut sticker_post = message(GROUP, 104, TARGET, "");
+    sticker_post.as_object_mut().unwrap().remove("text");
+    sticker_post["sticker"] = sticker("rated-sticker", None);
+    for (id, mut target, input, expected) in [
+        (
+            201,
+            text,
+            "+",
+            "<blockquote>Привет, ＠voter_name!\n&lt;b&gt;Тест&lt;/b&gt; &amp; текст</blockquote>\n<a href=\"https://t.me/c/1234567183/101\">к сообщению</a>",
+        ),
+        (
+            202,
+            captioned,
+            "-",
+            "<blockquote>Подпись &lt;фото&gt;</blockquote>\n<a href=\"https://t.me/c/1234567183/102\">к сообщению</a>",
+        ),
+        (
+            203,
+            photo(103),
+            "+",
+            "<a href=\"https://t.me/c/1234567183/103\">к сообщению</a>",
+        ),
+        (
+            204,
+            sticker_post,
+            "-",
+            "<a href=\"https://t.me/c/1234567183/104\">к сообщению</a>",
+        ),
+    ] {
+        target["from"]["username"] = json!("recipient_name");
+        target["chat"]["is_forum"] = json!(true);
+        target["message_thread_id"] = json!(21);
+        target["is_topic_message"] = json!(true);
+        ctx.send(target.clone()).await;
+        if id == 202 {
+            slovobot_pro::db::rep::toggle_rating_mute(ctx.pool(), GROUP, TARGET)
+                .await
+                .unwrap();
+        }
+        sqlx::query("DELETE FROM rep_cooldowns WHERE chat_id = $1")
+            .bind(GROUP)
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+        let mut vote = message(GROUP, id, VOTER, input);
+        vote["from"]["username"] = json!("voter_name");
+        vote["from"]["first_name"] = json!("Иван <А> @voter_name");
+        vote["chat"]["is_forum"] = json!(true);
+        vote["message_thread_id"] = json!(21);
+        vote["is_topic_message"] = json!(true);
+        ctx.mock.take_requests();
+        ctx.send(reply(vote, target.clone())).await;
+        let post = only_request(&ctx.mock, "sendMessage");
+        let text = post.fields["text"].as_str().unwrap();
+        assert!(text.contains("Иван &lt;А&gt;"));
+        assert!(!text.contains("@voter_name") && !text.contains("tg://user"));
+        assert_eq!(text.contains("@recipient_name"), id == 201);
+        assert_eq!(text.split_once('\n').unwrap().1, expected);
+        assert_eq!(post.fields["chat_id"], GROUP);
+        assert_eq!(post.fields["parse_mode"], "HTML");
+        assert_eq!(post.fields["link_preview_options"]["is_disabled"], true);
+        assert!(post.fields.get("reply_parameters").is_none());
+        assert_eq!(post.fields["message_thread_id"], 21);
+    }
+}
+
+#[tokio::test]
 async fn native_reactions_apply_configured_reputation_only_once() {
     const GROUP: i64 = -1008880146;
     const AUTHOR: i64 = 880048;
@@ -1021,7 +1110,10 @@ async fn native_reactions_apply_configured_reputation_only_once() {
     let Some(ctx) = TestContext::new(&[GROUP], &[AUTHOR, VOTER]).await else {
         return;
     };
-    let source = message(GROUP, 1, AUTHOR, "Сообщение для реакции");
+    let mut source = message(GROUP, 1, AUTHOR, "Сообщение для реакции");
+    source["chat"]["is_forum"] = json!(true);
+    source["message_thread_id"] = json!(77);
+    source["is_topic_message"] = json!(true);
     ctx.send(source.clone()).await;
     ctx.mock
         .set_response("getChatMember", member(AUTHOR, "administrator"));
@@ -1070,6 +1162,14 @@ async fn native_reactions_apply_configured_reputation_only_once() {
         .await
         .unwrap();
     let reply = only_request(&ctx.mock, "sendMessage");
+    assert!(reply.fields.get("reply_parameters").is_none());
+    assert_eq!(reply.fields["message_thread_id"], 77);
+    assert!(
+        reply.fields["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("<blockquote>Сообщение для реакции</blockquote>")
+    );
     assert!(
         reply.fields["text"]
             .as_str()
