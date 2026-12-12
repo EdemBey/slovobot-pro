@@ -8,6 +8,9 @@ token = "<telegram-bot-token>"
 # proxy_url = "socks5h://127.0.0.1:1080"
 # Optional: fallback Telegram user ID owning created sticker packs (used only for chat admins or owner)
 # owner_user_id = 0
+# Remove unengaged GIFs after a batch. 0 disables cleanup, 60 waits one minute.
+# The bot needs administrator status to receive reaction updates.
+gif_batch_cleanup_secs = 0
 
 [database]
 # Required: PostgreSQL 19 connection URL (override via DATABASE_URL)

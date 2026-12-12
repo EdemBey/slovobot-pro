@@ -36,6 +36,8 @@ pub struct TelegramConfig {
     pub proxy_url: Option<String>,
     #[serde(default)]
     pub owner_user_id: Option<i64>,
+    #[serde(default)]
+    pub gif_batch_cleanup_secs: u64,
 }
 
 impl fmt::Debug for TelegramConfig {
@@ -44,6 +46,7 @@ impl fmt::Debug for TelegramConfig {
             .field("token", &"[REDACTED]")
             .field("proxy_url", &self.proxy_url.as_ref().map(|_| "[REDACTED]"))
             .field("owner_user_id", &self.owner_user_id)
+            .field("gif_batch_cleanup_secs", &self.gif_batch_cleanup_secs)
             .finish()
     }
 }
@@ -319,6 +322,10 @@ impl AppConfig {
     }
 
     pub fn validate_for_runtime(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.telegram.gif_batch_cleanup_secs < 48 * 60 * 60,
+            "telegram.gif_batch_cleanup_secs must be less than 48 hours"
+        );
         anyhow::ensure!(
             !self.telegram.token.trim().is_empty(),
             "TELOXIDE_TOKEN (or telegram.token) must be set"

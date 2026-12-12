@@ -17,7 +17,7 @@ use tracing::{debug, info, warn};
 
 use slovobot_pro::bot::handlers::{
     handle_callback_query, handle_edited_message, handle_message, handle_message_reaction,
-    handle_my_chat_member,
+    handle_message_reaction_count, handle_my_chat_member,
 };
 use slovobot_pro::bot::quote_handler::flush_all_dm_batches;
 use slovobot_pro::bot::{AppBot, AppState, releases};
@@ -311,6 +311,7 @@ async fn async_main(healthcheck: bool) -> Result<()> {
         rep_triggers,
         rating_enabled,
         gif_enabled,
+        gif_cleanup: Default::default(),
         toxic_holders,
         chat_ranks,
         pack_locks: Arc::new(DashMap::new()),
@@ -379,6 +380,13 @@ async fn async_main(healthcheck: bool) -> Result<()> {
         .branch(Update::filter_message_reaction_updated().endpoint(handle_message_reaction))
         .branch(Update::filter_my_chat_member().endpoint(handle_my_chat_member))
         .branch(Update::filter_callback_query().endpoint(handle_callback_query));
+    let handler = if cfg.telegram.gif_batch_cleanup_secs > 0 {
+        handler.branch(
+            Update::filter_message_reaction_count_updated().endpoint(handle_message_reaction_count),
+        )
+    } else {
+        handler
+    };
 
     info!("starting slovobot-pro long-polling dispatcher");
     let mut dispatcher = Dispatcher::builder(bot, handler)
@@ -410,16 +418,19 @@ async fn async_main(healthcheck: bool) -> Result<()> {
     });
 
     let polling_metrics = Arc::clone(&metrics);
+    let gif_cleanup = state_for_shutdown.gif_cleanup.clone();
     let dispatch_result = dispatcher
         .try_dispatch_with_listener(
             listener,
             Arc::new(move |err: teloxide::RequestError| {
                 polling_metrics.record_telegram_error(&err);
+                gif_cleanup.cancel_all();
                 async move { warn!(error = %err, "Telegram polling error") }
             }),
         )
         .await;
     metrics.set_ready(false);
+    state_for_shutdown.gif_cleanup.cancel_all();
     shutdown_task.abort();
     if let Err(err) = &dispatch_result {
         metrics.record_telegram_error(err);

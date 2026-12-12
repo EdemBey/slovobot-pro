@@ -248,11 +248,26 @@ pub async fn handle_message_reaction(
     .await
 }
 
+pub async fn handle_message_reaction_count(
+    reaction: teloxide::types::MessageReactionCountUpdated,
+    state: AppState,
+) -> ResponseResult<()> {
+    state
+        .gif_cleanup
+        .keep(reaction.chat.id, reaction.message_id);
+    Ok(())
+}
+
 async fn process_message_reaction(
     bot: &AppBot,
     reaction: &MessageReactionUpdated,
     state: &AppState,
 ) -> AppResult<()> {
+    if !reaction.new_reaction.is_empty() || !reaction.old_reaction.is_empty() {
+        state
+            .gif_cleanup
+            .keep(reaction.chat.id, reaction.message_id);
+    }
     let Some(actor) = reaction.user().filter(|actor| !actor.is_bot) else {
         return Ok(());
     };
@@ -555,6 +570,9 @@ async fn ingest_message(
     edited_at: Option<DateTime<Utc>>,
     state: &AppState,
 ) -> AppResult<()> {
+    if let Some(replied) = msg.reply_to_message() {
+        state.gif_cleanup.keep(msg.chat.id, replied.id);
+    }
     let started = Instant::now();
     let span = info_span!(
         "db.ingest",

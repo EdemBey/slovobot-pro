@@ -97,6 +97,7 @@ pub async fn handle_my_chat_member(
     state: AppState,
 ) -> ResponseResult<()> {
     let seq = state.metrics.record_update(UpdateKind::MyChatMember);
+    state.gif_cleanup.cancel_chat(update.chat.id);
     let span = super::update_span("my_chat_member", Some(&update.chat));
     process_my_chat_member(update, state, seq)
         .instrument(span)
@@ -210,6 +211,7 @@ pub(super) async fn handle_chat_migration(
     if old_chat_id == new_chat_id {
         return Ok(());
     }
+    state.gif_cleanup.cancel_chat(ChatId(old_chat_id));
     // Lock per-chat pack mutexes in deterministic order while migrating DB state
     let (id_a, id_b) = if old_chat_id < new_chat_id {
         (old_chat_id, new_chat_id)

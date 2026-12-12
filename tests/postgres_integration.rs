@@ -1461,6 +1461,7 @@ fn test_bot_state(db: &Database) -> (AppBot, AppState) {
         rep_triggers: Cache::new(10),
         rating_enabled: Cache::new(10),
         gif_enabled: Cache::new(10),
+        gif_cleanup: Default::default(),
         toxic_holders: Cache::new(10),
         chat_ranks: Cache::new(10),
         pack_locks: Default::default(),

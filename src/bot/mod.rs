@@ -1,4 +1,5 @@
 pub mod commands;
+mod gif_cleanup;
 pub mod handlers;
 pub mod quote_handler;
 pub mod releases;
@@ -22,6 +23,7 @@ use crate::features::jokes::AnekSearchEntry;
 use crate::observability::Metrics;
 use crate::render::QuoteRenderer;
 use crate::render::assets::AssetCache;
+pub use gif_cleanup::GifCleanup;
 
 /// Globally rate-limited Telegram Bot API handle (protects against HTTP 429 flood-wait).
 pub type AppBot = Throttle<Bot>;
@@ -66,6 +68,7 @@ pub struct AppState {
     pub rep_triggers: SyncCache<i64, Arc<ChatRepTriggers>>,
     pub rating_enabled: SyncCache<i64, bool>,
     pub gif_enabled: SyncCache<i64, bool>,
+    pub gif_cleanup: GifCleanup,
     pub toxic_holders: SyncCache<i64, Option<i64>>,
     pub chat_ranks: SyncCache<i64, i64>,
     pub pack_locks: Arc<DashMap<i64, Arc<Mutex<()>>>>,

@@ -720,6 +720,10 @@ async fn run_command(
                     return Ok(());
                 }
                 // Send sequentially (Telegram Bot API forbids animations in sendMediaGroup) with gentle pacing
+                let mut cleanup = state_c
+                    .gif_cleanup
+                    .begin(&bot_c, &state_c, chat_id, items.len())
+                    .await;
                 for (idx, item) in items.iter().enumerate() {
                     if idx > 0 {
                         tokio::time::sleep(Duration::from_millis(220)).await;
@@ -763,6 +767,9 @@ async fn run_command(
                         }
                     };
                     if let Some(m) = sent {
+                        if let Some(batch) = &mut cleanup {
+                            batch.record(&m);
+                        }
                         let _ = media_pool::record_bot_sent_media(
                             state_c.db.pool(),
                             chat_id.0,
@@ -771,6 +778,9 @@ async fn run_command(
                         )
                         .await;
                     }
+                }
+                if let Some(batch) = cleanup {
+                    batch.schedule(bot_c, &state_c);
                 }
                 Ok(())
             });
