@@ -517,6 +517,10 @@ async fn admin_commands_fail_closed_and_callbacks_are_chat_bound() {
             "/qd",
             "Удалять стикеры из пака чата могут только администраторы.",
         ),
+        (
+            "/nofuck_hardcore",
+            "Переключать хардкор-режим «Без мата» могут только администраторы чата.",
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -2008,7 +2012,24 @@ async fn reputation_media_toxic_and_edited_nofuck() {
 
     ctx.send(alice_message(50, "/nofuck_challenge")).await;
     assert!(ctx.state.active_nofuck.contains(&(CHAT, ALICE)));
-    let clean = alice_message(51, "Добрый день");
+    ctx.mock.take_requests();
+    let now = chrono::Utc::now().timestamp();
+    let mut forwarded = alice_message(51, "блять");
+    forwarded["date"] = json!(now);
+    forwarded["forward_origin"] = json!({
+        "type": "hidden_user", "sender_user_name": "Someone", "date": now - 60
+    });
+    ctx.send(forwarded).await;
+    let mut delayed = alice_message(49, "блять");
+    delayed["date"] = json!(now - 60);
+    ctx.send(delayed.clone()).await;
+    delayed["edit_date"] = json!(now);
+    ctx.edit(delayed).await;
+    assert!(ctx.state.active_nofuck.contains(&(CHAT, ALICE)));
+    assert!(ctx.mock.requests("sendMessage").is_empty());
+
+    let mut clean = alice_message(52, "Добрый день");
+    clean["date"] = json!(now);
     ctx.send(clean.clone()).await;
     let before = ctx
         .state
@@ -2050,6 +2071,51 @@ async fn reputation_media_toxic_and_edited_nofuck() {
     .await
     .unwrap();
     assert_eq!(challenge, (false, 1));
+}
+
+#[tokio::test]
+async fn nofuck_hardcore_counts_edits_of_older_messages() {
+    const CHAT: i64 = -1008880181;
+    const ALICE: i64 = 880081;
+    const ADMIN: i64 = 880082;
+    let Some(ctx) = TestContext::new(&[CHAT], &[ALICE, ADMIN]).await else {
+        return;
+    };
+    ctx.send(message(CHAT, 1, ALICE, "Привет")).await;
+    ctx.send(message(CHAT, 2, ALICE, "/nofuck_challenge")).await;
+    assert!(ctx.state.active_nofuck.contains(&(CHAT, ALICE)));
+    let now = chrono::Utc::now().timestamp();
+    let mut older = message(CHAT, 3, ALICE, "Добрый вечер");
+    older["date"] = json!(now - 60);
+    ctx.send(older.clone()).await;
+    older["text"] = json!("блять");
+    older["edit_date"] = json!(now);
+    ctx.mock.take_requests();
+    ctx.edit(older.clone()).await;
+    assert!(
+        ctx.state.active_nofuck.contains(&(CHAT, ALICE)),
+        "an edit of an older message is ignored by default"
+    );
+    assert!(ctx.mock.requests("sendMessage").is_empty());
+
+    ctx.mock
+        .set_response("getChatMember", member(ADMIN, "administrator"));
+    ctx.send(message(CHAT, 4, ADMIN, "/nofuck_hardcore")).await;
+    assert!(
+        only_request(&ctx.mock, "sendMessage").fields["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Хардкор-режим «Без мата» включён")
+    );
+    ctx.mock.take_requests();
+    older["edit_date"] = json!(now + 1);
+    ctx.edit(older).await;
+    assert!(!ctx.state.active_nofuck.contains(&(CHAT, ALICE)));
+    assert!(ctx.mock.requests("sendMessage").iter().any(|r| {
+        r.fields["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("нарушил условия вызова"))
+    }));
 }
 
 #[tokio::test]

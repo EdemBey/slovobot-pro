@@ -839,14 +839,56 @@ async fn full_postgres_integration_suite() {
     assert!(matches!(nf_start, ChallengeStartOutcome::Started { .. }));
     let active_pairs = nofuck::load_active_participants(pool).await.unwrap();
     assert!(active_pairs.contains(&(chat_id, alice)));
-    let nf_viol = nofuck::record_violation(pool, chat_id, alice, now + Duration::seconds(3600))
-        .await
-        .unwrap()
-        .expect("active challenge must record violation");
+    let stale =
+        nofuck::record_violation(pool, chat_id, alice, now - Duration::seconds(1), None, now)
+            .await
+            .unwrap();
+    assert!(stale.is_none());
+    let same_second = DateTime::from_timestamp(now.timestamp(), 0).unwrap();
+    let nf_viol = nofuck::record_violation(
+        pool,
+        chat_id,
+        alice,
+        same_second,
+        None,
+        now + Duration::seconds(3600),
+    )
+    .await
+    .unwrap()
+    .expect("active challenge must record violation");
     assert_eq!(nf_viol.streak_secs, 3600);
     assert!(nf_viol.is_new_record);
     let active_after = nofuck::load_active_participants(pool).await.unwrap();
     assert!(!active_after.contains(&(chat_id, alice)));
+
+    // Hardcore mode: an edit made during the streak counts even for a message sent before it.
+    let restart = now + Duration::seconds(7200);
+    let older = restart - Duration::seconds(60);
+    let edit = restart + Duration::seconds(5);
+    nofuck::start_or_status(pool, chat_id, alice, restart)
+        .await
+        .unwrap();
+    let ignored = nofuck::record_violation(pool, chat_id, alice, older, Some(edit), edit)
+        .await
+        .unwrap();
+    assert!(
+        ignored.is_none(),
+        "an old message edit is ignored by default"
+    );
+    assert!(nofuck::toggle_hardcore(pool, chat_id).await.unwrap());
+    let early_edit = nofuck::record_violation(pool, chat_id, alice, older, Some(older), edit)
+        .await
+        .unwrap();
+    assert!(
+        early_edit.is_none(),
+        "an edit before the start never counts"
+    );
+    let hardcore = nofuck::record_violation(pool, chat_id, alice, older, Some(edit), edit)
+        .await
+        .unwrap()
+        .expect("hardcore mode counts an edit made during the streak");
+    assert_eq!(hardcore.streak_secs, 5);
+    assert!(!nofuck::toggle_hardcore(pool, chat_id).await.unwrap());
 
     // 7. GIF & Sticker pool + per-chat isolation on identical file_unique_id + voting
     media_pool::index_media(

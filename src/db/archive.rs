@@ -693,12 +693,12 @@ pub async fn migrate_chat_id(
         r#"
         INSERT INTO chats (
             chat_id, chat_type, title, username, is_forum,
-            rating_enabled, gif_enabled, custom_rep_triggers, created_at, updated_at,
+            rating_enabled, gif_enabled, nofuck_hardcore, custom_rep_triggers, created_at, updated_at,
             bot_status, bot_is_admin, bot_status_updated_at,
             release_notifications, release_notification_version
         )
         SELECT $2, 'supergroup', title, username, is_forum,
-               rating_enabled, gif_enabled, custom_rep_triggers, created_at, NOW(),
+               rating_enabled, gif_enabled, nofuck_hardcore, custom_rep_triggers, created_at, NOW(),
                bot_status, bot_is_admin, bot_status_updated_at,
                release_notifications, release_notification_version
         FROM chats
@@ -709,6 +709,7 @@ pub async fn migrate_chat_id(
             username = COALESCE(chats.username, EXCLUDED.username),
             rating_enabled = EXCLUDED.rating_enabled,
             gif_enabled = EXCLUDED.gif_enabled,
+            nofuck_hardcore = EXCLUDED.nofuck_hardcore,
             custom_rep_triggers = chats.custom_rep_triggers OR EXCLUDED.custom_rep_triggers,
             bot_status = CASE WHEN chats.bot_status_updated_at IS NULL
                               THEN EXCLUDED.bot_status ELSE chats.bot_status END,

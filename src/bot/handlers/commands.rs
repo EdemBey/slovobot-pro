@@ -409,6 +409,30 @@ async fn run_command(
             };
             send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), reply).await?;
         }
+        BotCommand::NofuckHardcore => {
+            if !is_group {
+                return Ok(());
+            }
+            if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
+                send_html(
+                    bot,
+                    &state.metrics,
+                    chat_id,
+                    thread_id,
+                    Some(msg.id),
+                    "Переключать хардкор-режим «Без мата» могут только администраторы чата.",
+                )
+                .await?;
+                return Ok(());
+            }
+            let enabled = nofuck::toggle_hardcore(state.db.pool(), chat_id.0).await?;
+            let reply = if enabled {
+                "Хардкор-режим «Без мата» включён 💀 Мат в правке прерывает серию, даже если сообщение отправлено до её начала."
+            } else {
+                "Хардкор-режим «Без мата» выключен. Правки сообщений, отправленных до начала серии, её не прерывают."
+            };
+            send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), reply).await?;
+        }
         BotCommand::RatingMute => {
             if !is_group {
                 return Ok(());

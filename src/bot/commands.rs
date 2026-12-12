@@ -12,6 +12,7 @@ pub enum BotCommand {
     Top,
     Toxic,
     NofuckChallenge,
+    NofuckHardcore,
     Rating,
     RatingCommands,
     RatingSwitch,
@@ -37,7 +38,7 @@ pub enum BotCommand {
 }
 
 impl BotCommand {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::Start,
         Self::Help,
         Self::Commands,
@@ -46,6 +47,7 @@ impl BotCommand {
         Self::Top,
         Self::Toxic,
         Self::NofuckChallenge,
+        Self::NofuckHardcore,
         Self::Rating,
         Self::RatingCommands,
         Self::RatingSwitch,
@@ -84,6 +86,7 @@ impl BotCommand {
             Self::Top => "top",
             Self::Toxic => "toxic",
             Self::NofuckChallenge => "nofuck_challenge",
+            Self::NofuckHardcore => "nofuck_hardcore",
             Self::Rating => "rating",
             Self::RatingCommands => "rating_commands",
             Self::RatingSwitch => "rating_switch",
@@ -151,6 +154,7 @@ pub fn parse_command(text: &str, bot_username: &str) -> Option<ParsedCommand> {
         "top" => BotCommand::Top,
         "toxic" => BotCommand::Toxic,
         "nofuck_challenge" => BotCommand::NofuckChallenge,
+        "nofuck_hardcore" => BotCommand::NofuckHardcore,
         "rating" => BotCommand::Rating,
         "rating_commands" => BotCommand::RatingCommands,
         "rating_switch" => BotCommand::RatingSwitch,

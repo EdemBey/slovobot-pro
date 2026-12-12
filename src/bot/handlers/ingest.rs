@@ -492,15 +492,24 @@ async fn check_nofuck_violation(
         return Ok(());
     }
     if !state.active_nofuck.contains(&(chat_id.0, uid))
+        || msg.forward_origin().is_some()
         || is_slash_command(msg, text)
         || !contains_profanity(text, &extract_profanity_skip_ranges(text, entities))
     {
         return Ok(());
     }
 
-    let violation = nofuck::record_violation(state.db.pool(), chat_id.0, uid, Utc::now()).await?;
-    state.active_nofuck.remove(&(chat_id.0, uid));
+    let violation = nofuck::record_violation(
+        state.db.pool(),
+        chat_id.0,
+        uid,
+        msg.date,
+        msg.edit_date().copied(),
+        Utc::now(),
+    )
+    .await?;
     if let Some(violation) = violation {
+        state.active_nofuck.remove(&(chat_id.0, uid));
         state
             .metrics
             .nofuck_violations_total
