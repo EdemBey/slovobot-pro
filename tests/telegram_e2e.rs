@@ -908,12 +908,15 @@ async fn multi_point_reputation_charges_the_giver_and_replaces_notices_in_its_to
         ))
         .await;
     }
-    sqlx::query("INSERT INTO rep_balances (chat_id, user_id, balance) VALUES ($1, $2, 20)")
-        .bind(GROUP)
-        .bind(VOTER)
-        .execute(ctx.pool())
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO rep_balances (chat_id, user_id, balance) VALUES ($1, $2, 20), ($1, $3, 10)",
+    )
+    .bind(GROUP)
+    .bind(VOTER)
+    .bind(TARGET)
+    .execute(ctx.pool())
+    .await
+    .unwrap();
     let read_balance = |user| {
         sqlx::query_scalar::<_, i64>(
             "SELECT balance FROM rep_balances WHERE chat_id = $1 AND user_id = $2",
@@ -923,9 +926,9 @@ async fn multi_point_reputation_charges_the_giver_and_replaces_notices_in_its_to
         .fetch_one(ctx.pool())
     };
     for (offset, (input, thread, points, giver, target)) in [
-        ("3/10", 21, 3, 17, 3),
-        ("-2/10", 22, 2, 15, 1),
-        ("-10/10", 21, 10, 5, -9),
+        ("3/10", 21, 3, 17, 13),
+        ("-2/10", 22, 2, 15, 11),
+        ("-10/10", 21, 10, 5, 1),
     ]
     .into_iter()
     .enumerate()
@@ -990,6 +993,19 @@ async fn multi_point_reputation_charges_the_giver_and_replaces_notices_in_its_to
         sqlx::query("UPDATE rep_cooldowns SET cooldown_until = NOW() - INTERVAL '1 second' WHERE chat_id = $1")
             .bind(GROUP).execute(ctx.pool()).await.unwrap();
         ctx.mock.take_requests();
+    }
+
+    // A bare number is ordinary chat text, and a vote that would take the target below zero
+    // is dropped without a notice, a charge or a cooldown.
+    for (offset, input) in ["5", "-2/10"].into_iter().enumerate() {
+        ctx.send(reply(
+            in_topic(message(GROUP, 30 + offset as i32, VOTER, input), 21),
+            in_topic(message(GROUP, 1, TARGET, "Сообщение для оценки"), 21),
+        ))
+        .await;
+        assert!(ctx.mock.requests("sendMessage").is_empty(), "{input}");
+        assert_eq!(read_balance(TARGET).await.unwrap(), 1, "{input}");
+        assert_eq!(read_balance(VOTER).await.unwrap(), 5, "{input}");
     }
 }
 

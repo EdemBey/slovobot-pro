@@ -3,7 +3,8 @@ use rand::RngExt;
 use crate::db::rep::{ChatRepTriggers, RatingEntry, RepChangeOutcome, TriggerEditOp};
 use crate::features::text::{escape_html, format_ru_duration_accusative, plural_ru};
 
-/// Match a reply message text against explicit integer deltas (-max..max) or configured +/- words & emojis.
+/// Match a reply message text against an explicit `N/10` rating (`1 <= |N| <= 10`, capped by
+/// `max_delta`) or configured +/- words & emojis. A bare integer is ordinary chat text.
 pub fn match_rep_trigger(
     text: &str,
     triggers: &ChatRepTriggers,
@@ -25,17 +26,14 @@ fn match_rep_trigger_with(
         return None;
     }
 
-    let explicit = if let Some(points) = trimmed.strip_suffix("/10") {
+    // `1/10` and `-1/10` count as an ordinary `+` and `-`, so they stay free for the giver.
+    let explicit = trimmed.strip_suffix("/10").and_then(|points| {
         points
             .parse::<i32>()
             .ok()
-            .filter(|n| (2..=10).contains(&n.unsigned_abs()))
-    } else {
-        trimmed.parse::<i32>().ok()
-    };
-    if let Some(value) =
-        explicit.filter(|n| *n != 0 && n.unsigned_abs() <= max_delta.unsigned_abs())
-    {
+            .filter(|n| (1..=10).contains(&n.unsigned_abs()))
+    });
+    if let Some(value) = explicit.filter(|n| n.unsigned_abs() <= max_delta.unsigned_abs()) {
         return Some((value, trimmed.to_owned()));
     }
 
@@ -253,7 +251,7 @@ pub fn format_rep_outcome(
     outcome: &RepChangeOutcome,
 ) -> Option<String> {
     match outcome {
-        RepChangeOutcome::Ignored => None,
+        RepChangeOutcome::Ignored | RepChangeOutcome::TargetBelowZero => None,
         RepChangeOutcome::Applied {
             giver_balance,
             target_balance,
@@ -305,7 +303,7 @@ pub fn format_rep_outcome(
 
 pub fn format_leaderboard(chat_title: &str, entries: &[RatingEntry]) -> String {
     if entries.is_empty() {
-        return "Рейтинг пока пуст. Ответьте «+» или числом на любое сообщение в чате.".to_owned();
+        return "Рейтинг пока пуст. Ответьте «+» или оценкой вроде <code>3/10</code> на любое сообщение в чате.".to_owned();
     }
     let mut out = format!("<b>Рейтинг {}</b>\n\n", escape_html(chat_title));
     for (idx, e) in entries.iter().enumerate() {
@@ -337,10 +335,15 @@ mod tests {
         let t = sample_triggers();
         assert_eq!(match_rep_trigger("+", &t, 10).map(|x| x.0), Some(1));
         assert_eq!(match_rep_trigger("-", &t, 10).map(|x| x.0), Some(-1));
-        assert_eq!(match_rep_trigger("5", &t, 10).map(|x| x.0), Some(5));
-        assert_eq!(match_rep_trigger("-10", &t, 10).map(|x| x.0), Some(-10));
-        assert_eq!(match_rep_trigger("11", &t, 10), None);
-        assert_eq!(match_rep_trigger("0", &t, 10), None);
+        assert_eq!(match_rep_trigger("5/10", &t, 10).map(|x| x.0), Some(5));
+        assert_eq!(match_rep_trigger("+3/10", &t, 10).map(|x| x.0), Some(3));
+        assert_eq!(match_rep_trigger("-10/10", &t, 10).map(|x| x.0), Some(-10));
+        assert_eq!(match_rep_trigger("1/10", &t, 10).map(|x| x.0), Some(1));
+        assert_eq!(match_rep_trigger("-1/10", &t, 10).map(|x| x.0), Some(-1));
+        for ignored in ["5", "-10", "+2", "1", "0", "0/10", "11/10", "3/5", "3/10!"] {
+            assert_eq!(match_rep_trigger(ignored, &t, 10), None, "{ignored}");
+        }
+        assert_eq!(match_rep_trigger("6/10", &t, 5), None);
         assert_eq!(match_rep_trigger("База!", &t, 10).map(|x| x.0), Some(1));
         assert_eq!(match_rep_trigger("Кринж.", &t, 10).map(|x| x.0), Some(-1));
         assert_eq!(match_rep_trigger("👍", &t, 10).map(|x| x.0), Some(1));

@@ -62,6 +62,8 @@ pub enum RepChangeOutcome {
         giver_balance: i64,
         required: i32,
     },
+    /// The vote would take the recipient below zero. Nothing is recorded and no notice is sent.
+    TargetBelowZero,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -467,6 +469,14 @@ async fn apply_reputation_change_inner(
         .find(|(u, _)| *u == target_id)
         .map(|(_, b)| *b)
         .unwrap_or(0);
+
+    // A rating never takes the recipient below zero. The chat lock and row locks above make
+    // concurrent votes see each other's committed balance. Reject the whole vote: no charge,
+    // no cooldown and no ledger entry.
+    if delta < 0 && target_curr + i64::from(delta) < 0 {
+        tx.rollback().await?;
+        return Ok(Some(RepChangeOutcome::TargetBelowZero));
+    }
 
     let points = delta.saturating_abs();
     let self_cost = if points > 1 { points } else { 0 };
