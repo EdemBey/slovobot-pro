@@ -206,13 +206,14 @@ async fn run_command(
                 let summary =
                     db_stats::get_chat_stats_with_rank(state_c.db.pool(), chat_id.0, Some(rank))
                         .await?;
-                send_html(
+                send_html_with_collapse_title(
                     &bot_c,
                     &state_c.metrics,
                     chat_id,
                     thread_id,
                     Some(msg_id),
                     &format_chat_stat(&summary),
+                    None,
                 )
                 .await?;
                 Ok(())
@@ -225,25 +226,27 @@ async fn run_command(
             if is_group {
                 let words = db_stats::get_chat_top_words(state.db.pool(), chat_id.0, 100).await?;
                 let title = format!("Топ-100 слов чата {}", msg.chat.title().unwrap_or(""));
-                send_html(
+                send_html_with_collapse_title(
                     bot,
                     &state.metrics,
                     chat_id,
                     thread_id,
                     Some(msg.id),
                     &format_top_words(&title, &words),
+                    None,
                 )
                 .await?;
             } else if let Some(user) = msg.from.as_ref() {
                 let words =
                     db_stats::get_user_top_words(state.db.pool(), user.id.0 as i64, 100).await?;
-                send_html(
+                send_html_with_collapse_title(
                     bot,
                     &state.metrics,
                     chat_id,
                     None,
                     Some(msg.id),
                     &format_top_words("Топ-100 ваших самых частых слов", &words),
+                    None,
                 )
                 .await?;
             }
@@ -384,13 +387,14 @@ async fn run_command(
             }
             let entries = rep::get_rating_leaderboard(state.db.pool(), chat_id.0, 25).await?;
             let title = msg.chat.title().unwrap_or("чата");
-            send_html(
+            send_html_with_collapse_title(
                 bot,
                 &state.metrics,
                 chat_id,
                 thread_id,
                 Some(msg.id),
                 &format_leaderboard(title, &entries),
+                None,
             )
             .await?;
         }
@@ -1001,7 +1005,16 @@ async fn handle_me_command(bot: &AppBot, state: &AppState, msg: &Message) -> App
             Some(stat) => {
                 let html =
                     format_user_chat_me(&user_display_name(user), &stat, &state.bot_username);
-                send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), &html).await?;
+                send_html_with_collapse_title(
+                    bot,
+                    &state.metrics,
+                    chat_id,
+                    thread_id,
+                    Some(msg.id),
+                    &html,
+                    Some("Моя статистика"),
+                )
+                .await?;
             }
             None => {
                 send_html(

@@ -21,16 +21,16 @@ use crate::render::{PollOptionCard, QuoteEntity, QuoteEntityKind, QuoteSpecialCa
 
 /// Safe per-chunk ceiling (Telegram enforces 4096 UTF-16 code units for text messages).
 const MAX_TELEGRAM_HTML_UTF16: usize = 3950;
-/// Collapse long bot messages into a Telegram expandable blockquote so they do not flood chats.
-const EXPANDABLE_HTML_MAX_CHARS: usize = 100;
-const EXPANDABLE_HTML_MAX_LINES: usize = 4;
+/// Long command output (jokes, tops, ratings, stats, changelog) longer than this collapses
+/// into a Telegram expandable blockquote so it does not flood the chat.
+const EXPANDABLE_HTML_MAX_CHARS: usize = 600;
+const EXPANDABLE_HTML_MAX_LINES: usize = 10;
 const EXPANDABLE_BLOCKQUOTE_OPEN: &str = "<blockquote expandable>";
 const EXPANDABLE_BLOCKQUOTE_CLOSE: &str = "</blockquote>";
 const EXPANDABLE_WRAPPER_UTF16: usize =
     EXPANDABLE_BLOCKQUOTE_OPEN.len() + EXPANDABLE_BLOCKQUOTE_CLOSE.len();
 
 /// Send an HTML text message preserving Telegram Forum `message_thread_id`,
-/// collapsing long replies into `<blockquote expandable>`,
 /// splitting cleanly on line boundaries when exceeding Telegram's 4096-char limit,
 /// and retrying without thread_id if Telegram rejects General topic thread_id == 1.
 pub async fn send_html(
@@ -41,12 +41,14 @@ pub async fn send_html(
     reply_to: Option<teloxide::types::MessageId>,
     html: &str,
 ) -> AppResult<Message> {
-    send_html_with_collapse_title(bot, metrics, chat_id, thread_id, reply_to, html, None).await
+    let chunks = split_telegram_html(html, MAX_TELEGRAM_HTML_UTF16);
+    send_html_chunks(bot, metrics, chat_id, thread_id, reply_to, &chunks).await
 }
 
-/// Like [`send_html`], but prepends `<b>{title}:</b>` above the collapsed `<blockquote expandable>`
-/// when the message is collapsed and does not already start with its own single-line `<b>...</b>`
-/// heading. Short messages are sent unchanged without the title.
+/// Like [`send_html`] for long command output (jokes, tops, ratings, stats, changelog):
+/// collapses it into `<blockquote expandable>` above the thresholds and prepends
+/// `<b>{title}:</b>` when the message does not already start with its own single-line
+/// `<b>...</b>` heading. Short messages are sent unchanged without the title.
 pub async fn send_html_with_collapse_title(
     bot: &AppBot,
     metrics: &Metrics,
@@ -58,13 +60,24 @@ pub async fn send_html_with_collapse_title(
 ) -> AppResult<Message> {
     let chunks =
         format_telegram_html_chunks_with_title(html, collapse_title, MAX_TELEGRAM_HTML_UTF16);
+    send_html_chunks(bot, metrics, chat_id, thread_id, reply_to, &chunks).await
+}
+
+async fn send_html_chunks(
+    bot: &AppBot,
+    metrics: &Metrics,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    reply_to: Option<teloxide::types::MessageId>,
+    chunks: &[String],
+) -> AppResult<Message> {
     let mut last_msg = None;
     for (idx, chunk) in chunks.iter().enumerate() {
         let r_to = if idx == 0 { reply_to } else { None };
         let msg = send_html_single(bot, metrics, chat_id, thread_id, r_to, chunk, true).await?;
         last_msg = Some(msg);
     }
-    Ok(last_msg.expect("format_telegram_html_chunks always yields at least 1 chunk"))
+    Ok(last_msg.expect("HTML splitting always yields at least 1 chunk"))
 }
 
 async fn send_html_single(
@@ -347,7 +360,7 @@ fn split_leading_bold_header(html: &str) -> Option<(&str, &str)> {
 }
 
 /// Format an HTML message for Telegram: split on line boundaries within `max_utf16` and wrap
-/// long messages (> 100 visible chars or > 4 lines) in `<blockquote expandable>` so they do not
+/// long messages (> 600 visible chars or > 10 lines) in `<blockquote expandable>` so they do not
 /// flood the chat. A single-line leading `<b>...</b>` heading is kept above the collapsed quote.
 pub fn format_telegram_html_chunks(html: &str, max_utf16: usize) -> Vec<String> {
     format_telegram_html_chunks_with_title(html, None, max_utf16)
@@ -1304,7 +1317,10 @@ mod tests {
             )]
         );
 
-        let with_own_header = format!("<b>Свой заголовок</b>\n\n{}", "б".repeat(120));
+        let with_own_header = format!(
+            "<b>Свой заголовок</b>\n\n{}",
+            "б".repeat(EXPANDABLE_HTML_MAX_CHARS + 20)
+        );
         let chunks = format_telegram_html_chunks_with_title(
             &with_own_header,
             Some("Fallback"),
