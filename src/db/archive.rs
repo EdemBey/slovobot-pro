@@ -1006,11 +1006,13 @@ pub async fn migrate_chat_id(
 
     sqlx::query(
         r#"
-        INSERT INTO rep_cooldowns (chat_id, giver_id, cooldown_until, last_delta, updated_at)
-        SELECT $2, giver_id, cooldown_until, last_delta, updated_at
+        INSERT INTO rep_cooldowns (chat_id, giver_id, target_id, cooldown_until, last_delta, updated_at)
+        SELECT $2, giver_id, target_id, cooldown_until, last_delta, updated_at
         FROM rep_cooldowns
         WHERE chat_id = $1
-        ON CONFLICT (chat_id, giver_id) DO UPDATE SET
+        ON CONFLICT (chat_id, giver_id, target_id) DO UPDATE SET
+            last_delta = CASE WHEN rep_cooldowns.cooldown_until < EXCLUDED.cooldown_until
+                              THEN EXCLUDED.last_delta ELSE rep_cooldowns.last_delta END,
             cooldown_until = GREATEST(rep_cooldowns.cooldown_until, EXCLUDED.cooldown_until),
             updated_at = NOW()
         "#,

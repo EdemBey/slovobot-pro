@@ -180,6 +180,8 @@ pub struct ReputationConfig {
     pub allow_negative_self_balance: bool,
     #[serde(default = "default_base_cooldown_secs")]
     pub base_cooldown_secs: u64,
+    #[serde(default)]
+    pub cooldown_per_target: bool,
 }
 
 impl Default for ReputationConfig {
@@ -188,6 +190,7 @@ impl Default for ReputationConfig {
             max_delta: default_max_delta(),
             allow_negative_self_balance: true,
             base_cooldown_secs: default_base_cooldown_secs(),
+            cooldown_per_target: false,
         }
     }
 }

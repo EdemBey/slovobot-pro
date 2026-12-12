@@ -52,6 +52,8 @@ max_delta = 10
 allow_negative_self_balance = true
 # Cooldown in seconds for one point. Multi-point changes multiply this by the number of points.
 base_cooldown_secs = 120
+# Track cooldowns separately for each recipient in the same chat.
+cooldown_per_target = false
 
 [toxic]
 # Probabilities in basis points (10000 = 100%, 1500 = 15%, 1000 = 10%, 100 = 1%)

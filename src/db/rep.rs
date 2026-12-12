@@ -400,22 +400,21 @@ async fn apply_reputation_change_inner(
         }
     }
 
-    // A row must exist before locking so simultaneous first votes cannot bypass cooldown.
-    sqlx::query(
-        "INSERT INTO rep_cooldowns (chat_id, giver_id, cooldown_until, last_delta)
-         VALUES ($1, $2, $3, 0) ON CONFLICT (chat_id, giver_id) DO NOTHING",
+    // The chat advisory lock also serializes first votes. Honor outstanding
+    // cooldowns when switching between per-giver (target 0) and per-pair mode.
+    let cooldown_target = if cfg.cooldown_per_target {
+        target_id
+    } else {
+        0
+    };
+    let cd: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT MAX(cooldown_until) FROM rep_cooldowns
+         WHERE chat_id = $1 AND giver_id = $2 AND ($3::bigint = 0 OR target_id IN (0, $3))",
     )
     .bind(chat_id)
     .bind(giver_id)
-    .bind(now)
-    .execute(&mut *tx)
-    .await?;
-    let cd = sqlx::query_scalar::<_, DateTime<Utc>>(
-        "SELECT cooldown_until FROM rep_cooldowns WHERE chat_id = $1 AND giver_id = $2 FOR UPDATE",
-    )
-    .bind(chat_id)
-    .bind(giver_id)
-    .fetch_optional(&mut *tx)
+    .bind(cooldown_target)
+    .fetch_one(&mut *tx)
     .await?;
 
     if let Some(until) = cd
@@ -547,8 +546,16 @@ async fn apply_reputation_change_inner(
     let cooldown_until = now + Duration::seconds(cooldown_secs);
     sqlx::query(
         r#"
-        UPDATE rep_cooldowns SET cooldown_until = $3, last_delta = $4, updated_at = $5
-        WHERE chat_id = $1 AND giver_id = $2
+        WITH expired AS (
+            DELETE FROM rep_cooldowns
+            WHERE chat_id = $1 AND giver_id = $2 AND target_id <> $6 AND cooldown_until <= $5
+        )
+        INSERT INTO rep_cooldowns (chat_id, giver_id, target_id, cooldown_until, last_delta, updated_at)
+        VALUES ($1, $2, $6, $3, $4, $5)
+        ON CONFLICT (chat_id, giver_id, target_id) DO UPDATE SET
+            cooldown_until = EXCLUDED.cooldown_until,
+            last_delta = EXCLUDED.last_delta,
+            updated_at = EXCLUDED.updated_at
         "#,
     )
     .bind(chat_id)
@@ -556,6 +563,7 @@ async fn apply_reputation_change_inner(
     .bind(cooldown_until)
     .bind(delta)
     .bind(now)
+    .bind(cooldown_target)
     .execute(&mut *tx)
     .await?;
 

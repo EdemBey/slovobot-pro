@@ -1130,6 +1130,16 @@ async fn full_postgres_integration_suite() {
             .execute(pool)
             .await
             .unwrap();
+        sqlx::query("DELETE FROM rep_cooldowns WHERE chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM rep_reaction_votes WHERE chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
         sqlx::query("DELETE FROM nofuck_challenges WHERE chat_id = $1")
             .bind(cid)
             .execute(pool)
@@ -1162,6 +1172,7 @@ async fn full_postgres_integration_suite() {
         .await
         .unwrap();
     rep::toggle_rating_switch(pool, old_group_id).await.unwrap(); // rating_enabled -> false
+    verify_pair_cooldowns(pool, old_group_id, alice, bob, carol, now).await;
 
     let idx1 = quotes::next_pack_index(pool, old_group_id).await.unwrap();
     assert_eq!(idx1, 1);
@@ -1378,6 +1389,10 @@ async fn full_postgres_integration_suite() {
     );
 
     // Chat settings & chat_members FK survived migration
+    let targets: Vec<i64> = sqlx::query_scalar(
+        "SELECT target_id FROM rep_cooldowns WHERE chat_id = $1 AND giver_id = $2 ORDER BY target_id"
+    ).bind(new_supergroup_id).bind(alice).fetch_all(pool).await.unwrap();
+    assert_eq!(targets, [bob, carol]);
     assert!(
         !rep::is_rating_enabled(pool, new_supergroup_id)
             .await
@@ -1469,6 +1484,58 @@ fn test_bot_state(db: &Database) -> (AppBot, AppState) {
         pending_pack_imports: Cache::new(10),
     };
     (bot, state)
+}
+
+async fn verify_pair_cooldowns(
+    pool: &PgPool,
+    chat: i64,
+    giver: i64,
+    first: i64,
+    second: i64,
+    now: DateTime<Utc>,
+) {
+    let global = ReputationConfig::default();
+    let pairs = ReputationConfig {
+        cooldown_per_target: true,
+        ..global.clone()
+    };
+    let vote = |id, target, cfg, time| {
+        rep::apply_reaction_reputation_change(pool, chat, giver, target, id, 1, "👍", cfg, time)
+    };
+    assert!(matches!(
+        vote(1, first, &global, now).await.unwrap(),
+        Some(RepChangeOutcome::Applied { .. })
+    ));
+    assert!(matches!(
+        vote(2, second, &pairs, now).await.unwrap(),
+        Some(RepChangeOutcome::Cooldown { .. })
+    ));
+    let later = now + Duration::seconds(global.cooldown_for_delta(1) + 1);
+    let (a, b) = tokio::join!(vote(3, first, &pairs, later), vote(4, first, &pairs, later));
+    let results = [a.unwrap(), b.unwrap()];
+    assert!(
+        results
+            .iter()
+            .any(|r| matches!(r, Some(RepChangeOutcome::Applied { .. })))
+    );
+    assert!(
+        results
+            .iter()
+            .any(|r| matches!(r, Some(RepChangeOutcome::Cooldown { .. })))
+    );
+    assert!(matches!(
+        vote(5, second, &global, later).await.unwrap(),
+        Some(RepChangeOutcome::Cooldown { .. })
+    ));
+    // A failed reaction did not consume the vote and the first recipient stays on cooldown.
+    assert!(matches!(
+        vote(2, second, &pairs, later).await.unwrap(),
+        Some(RepChangeOutcome::Applied { .. })
+    ));
+    assert!(matches!(
+        vote(6, first, &pairs, later).await.unwrap(),
+        Some(RepChangeOutcome::Cooldown { .. })
+    ));
 }
 
 async fn stored_membership(pool: &PgPool, chat_id: i64) -> (String, bool, DateTime<Utc>) {
