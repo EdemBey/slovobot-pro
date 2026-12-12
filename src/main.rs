@@ -108,6 +108,11 @@ async fn async_main(healthcheck: bool) -> Result<()> {
     let cfg = Arc::new(cfg);
 
     let db = Database::connect_and_migrate(&cfg.database).await?;
+    media_pool::reconcile_statuses(
+        &mut *db.pool().acquire().await?,
+        cfg.storage.gif_approval_score,
+    )
+    .await?;
     let db_pool_for_shutdown = db.pool().clone();
 
     let (http_shutdown_tx, http_shutdown_rx) = watch::channel(false);
@@ -485,7 +490,7 @@ async fn register_bot_commands(bot: &AppBot, metrics: &Metrics) {
         TgBotCommand::new("anek", "Анекдот с anekdot.ru"),
         TgBotCommand::new("ia", "Анекдот от нейросети"),
         TgBotCommand::new("gif", "Одобренная гифка"),
-        TgBotCommand::new("gfi", "Непросмотренная гифка"),
+        TgBotCommand::new("gfi", "Гифка для голосования"),
         TgBotCommand::new("sfi", "Неоцененный стикер"),
         TgBotCommand::new("sif", "Часто используемый стикер"),
     ];

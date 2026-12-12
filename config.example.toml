@@ -31,6 +31,8 @@ cache_dir = "/var/lib/slovobot/cache"
 twemoji_base_url = "https://cdn.jsdelivr.net/gh/jdecked/twemoji@latest/assets/72x72"
 # Media pool isolation: "chat" (per-group, default) or "global" (shared across chats)
 media_pool_scope = "chat"
+# Minimum net score for /gif. Set to 3 to keep scores 0, 1 and 2 in /gfi.
+gif_approval_score = 1
 
 [llm]
 # OpenAI-compatible API for /ia jokes (OpenAI, OpenRouter, Ollama, vLLM, etc.)

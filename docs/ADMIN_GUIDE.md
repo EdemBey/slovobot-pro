@@ -115,6 +115,7 @@
 | `FONT_DIR` | переменная среды | `/usr/share/fonts/slovobot` | Каталог с 10 отобранными статическими TTF-шрифтами (4,1 МБ) в Distroless-образе |
 | `TWEMOJI_BASE_URL` | `storage.twemoji_base_url` | `jsDelivr jdecked/twemoji` | Источник PNG 72x72 для эмодзи в цитатах (для офлайн-тестов: `TWEMOJI_OFFLINE=1`) |
 | `MEDIA_POOL_SCOPE` | `storage.media_pool_scope` | `chat` | Изоляция пула медиа: `chat` (отдельно на группу) или `global` (общий пул) |
+| — | `storage.gif_approval_score` | `1` | Минимальный суммарный рейтинг GIF для `/gif`, целое число от 1. При запуске бот применяет порог и к ранее сохранённым GIF. Для стикеров порог всегда равен 1. |
 | `LLM_BASE_URL` | `llm.base_url` | `https://api.openai.com/v1` | OpenAI-совместимый endpoint (`/chat/completions`); HTTP-редиректы отключены |
 | `LLM_API_KEY` | `llm.api_key` | пусто | Bearer-ключ для `/ia`. При подключении по loopback ключ можно опустить |
 | `LLM_MODEL` | `llm.model` | `gpt-4o-mini` | Имя модели (`timeout_secs = 25`, `user_cooldown_secs = 30`) |

@@ -652,7 +652,12 @@ pub async fn get_chat_title(pool: &PgPool, chat_id: i64) -> AppResult<Option<Str
 ///
 /// Safe even if both `migrate_to_chat_id` and `migrate_from_chat_id` arrive out of order or if
 /// early messages in `new_chat_id` already created rows before migration ran.
-pub async fn migrate_chat_id(pool: &PgPool, old_chat_id: i64, new_chat_id: i64) -> AppResult<bool> {
+pub async fn migrate_chat_id(
+    pool: &PgPool,
+    old_chat_id: i64,
+    new_chat_id: i64,
+    gif_approval_score: i32,
+) -> AppResult<bool> {
     if old_chat_id == new_chat_id {
         return Ok(false);
     }
@@ -1146,7 +1151,7 @@ pub async fn migrate_chat_id(pool: &PgPool, old_chat_id: i64, new_chat_id: i64) 
     .await?;
 
     // Merge usage_count on any duplicate media_pool rows that already landed in `new_chat_id`
-    sqlx::query(
+    let merged_media = sqlx::query_scalar::<_, i64>(
         r#"
         UPDATE media_pool new_m
         SET usage_count = new_m.usage_count + old_m.usage_count,
@@ -1155,11 +1160,12 @@ pub async fn migrate_chat_id(pool: &PgPool, old_chat_id: i64, new_chat_id: i64) 
         WHERE old_m.source_chat_id = $1
           AND new_m.source_chat_id = $2
           AND new_m.file_unique_id = old_m.file_unique_id
+        RETURNING new_m.id
         "#,
     )
     .bind(old_chat_id)
     .bind(new_chat_id)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
 
     sqlx::query(
@@ -1178,6 +1184,9 @@ pub async fn migrate_chat_id(pool: &PgPool, old_chat_id: i64, new_chat_id: i64) 
     .bind(new_chat_id)
     .execute(&mut *tx)
     .await?;
+    if !merged_media.is_empty() {
+        super::media_pool::recount_votes(&mut tx, &merged_media, gif_approval_score).await?;
+    }
 
     sqlx::query("DELETE FROM media_pool WHERE source_chat_id = $1")
         .bind(old_chat_id)

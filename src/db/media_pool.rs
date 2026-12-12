@@ -14,7 +14,7 @@ pub struct MediaPoolItem {
     pub score: i32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
 pub struct MediaVoteOutcome {
     pub media_id: i64,
     pub pool_kind: String,
@@ -48,6 +48,43 @@ pub async fn index_media(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Apply the configured threshold before serving updates. Keep indexed status
+/// lookups on the read path and repair legacy negative scores in small batches.
+pub async fn reconcile_statuses(
+    conn: &mut sqlx::PgConnection,
+    gif_approval_score: i32,
+) -> AppResult<()> {
+    let mut cursor = 0_i64;
+    loop {
+        let last: Option<i64> = sqlx::query_scalar(
+            r#"
+            WITH classified AS (
+                SELECT id, score, status,
+                       CASE WHEN score < 0 THEN 'banned'
+                            WHEN score >= CASE WHEN pool_kind = 'gif' THEN $2 ELSE 1 END THEN 'approved'
+                            ELSE 'unreviewed' END AS expected
+                FROM media_pool WHERE id > $1 AND status <> 'banned'
+            ), batch AS (
+                SELECT * FROM classified WHERE status <> expected ORDER BY id LIMIT 1000
+            ), changed AS (
+                UPDATE media_pool p SET status = b.expected, updated_at = NOW()
+                FROM batch b WHERE p.id = b.id AND p.score = b.score AND p.status = b.status
+                RETURNING p.id
+            )
+            SELECT MAX(id) FROM changed
+            "#,
+        )
+        .bind(cursor)
+        .bind(gif_approval_score)
+        .fetch_one(&mut *conn)
+        .await?;
+        let Some(last) = last else {
+            return Ok(());
+        };
+        cursor = last;
+    }
 }
 
 pub async fn fetch_gifs(
@@ -271,10 +308,14 @@ pub async fn vote_on_sent_media(
     replied_message_id: i32,
     user_id: i64,
     vote: i16,
+    gif_approval_score: i32,
 ) -> AppResult<Option<MediaVoteOutcome>> {
     let mut tx = pool.begin().await?;
+    // Different bot messages may refer to the same file. Serialize before changing
+    // a vote so that the next tally sees the previous voter's committed change.
     let media_id = sqlx::query_scalar::<_, i64>(
-        "SELECT media_id FROM bot_sent_media WHERE chat_id = $1 AND message_id = $2",
+        "SELECT p.id FROM bot_sent_media s JOIN media_pool p ON p.id = s.media_id
+         WHERE s.chat_id = $1 AND s.message_id = $2 FOR NO KEY UPDATE OF p",
     )
     .bind(chat_id)
     .bind(replied_message_id)
@@ -301,55 +342,43 @@ pub async fn vote_on_sent_media(
     .execute(&mut *tx)
     .await?;
 
-    let (upvotes, downvotes): (i64, i64) = sqlx::query_as(
-        r#"
-        SELECT
-            COUNT(*) FILTER (WHERE vote > 0)::BIGINT,
-            COUNT(*) FILTER (WHERE vote < 0)::BIGINT
-        FROM media_votes
-        WHERE media_id = $1
-        "#,
-    )
-    .bind(media_id)
-    .fetch_one(&mut *tx)
-    .await?;
-
-    let score = (upvotes - downvotes) as i32;
-    let new_status = if vote < 0 && score <= -1 {
-        "banned"
-    } else if score >= 1 {
-        "approved"
-    } else {
-        "unreviewed"
-    };
-
-    let pool_kind = sqlx::query_scalar::<_, String>(
-        r#"
-        UPDATE media_pool
-        SET upvotes = $2,
-            downvotes = $3,
-            score = $4,
-            status = $5,
-            updated_at = NOW()
-        WHERE id = $1
-        RETURNING pool_kind
-        "#,
-    )
-    .bind(media_id)
-    .bind(upvotes as i32)
-    .bind(downvotes as i32)
-    .bind(score)
-    .bind(new_status)
-    .fetch_one(&mut *tx)
-    .await?;
-
+    let outcome = recount_votes(&mut tx, &[media_id], gif_approval_score)
+        .await?
+        .pop();
     tx.commit().await?;
-    Ok(Some(MediaVoteOutcome {
-        media_id,
-        pool_kind,
-        new_status: new_status.to_owned(),
-        score,
-    }))
+    Ok(outcome)
+}
+
+/// The caller holds the affected media_pool rows until commit.
+pub(super) async fn recount_votes(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    media_ids: &[i64],
+    gif_approval_score: i32,
+) -> AppResult<Vec<MediaVoteOutcome>> {
+    let rows = sqlx::query_as::<_, MediaVoteOutcome>(
+        r#"
+        WITH tally AS (
+            SELECT media_id, COUNT(*) FILTER (WHERE vote > 0)::int AS upvotes,
+                   COUNT(*) FILTER (WHERE vote < 0)::int AS downvotes,
+                   SUM(vote)::int AS score
+            FROM media_votes WHERE media_id = ANY($1)
+            GROUP BY media_id
+        )
+        UPDATE media_pool p
+        SET upvotes = t.upvotes, downvotes = t.downvotes, score = t.score,
+            status = CASE WHEN t.score < 0 THEN 'banned'
+                          WHEN t.score >= CASE WHEN p.pool_kind = 'gif' THEN $2 ELSE 1 END THEN 'approved'
+                          ELSE 'unreviewed' END,
+            updated_at = NOW()
+        FROM tally t WHERE p.id = t.media_id
+        RETURNING p.id AS media_id, p.pool_kind, p.status AS new_status, p.score
+        "#,
+    )
+    .bind(media_ids)
+    .bind(gif_approval_score)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows)
 }
 
 pub async fn toggle_gif_enabled(pool: &PgPool, chat_id: i64) -> AppResult<bool> {

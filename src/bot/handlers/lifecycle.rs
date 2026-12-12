@@ -226,7 +226,13 @@ pub(super) async fn handle_chat_migration(
         retry_bot_membership(state, new_chat_id, None).await
     })
     .await?;
-    let migrated = archive::migrate_chat_id(state.db.pool(), old_chat_id, new_chat_id).await?;
+    let migrated = archive::migrate_chat_id(
+        state.db.pool(),
+        old_chat_id,
+        new_chat_id,
+        state.cfg.storage.gif_approval_score,
+    )
+    .await?;
     state.pending_bot_memberships.remove(&old_chat_id);
     if migrated {
         info!(

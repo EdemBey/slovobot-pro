@@ -103,6 +103,8 @@ pub struct StorageConfig {
     pub twemoji_base_url: String,
     #[serde(default = "default_media_pool_scope")]
     pub media_pool_scope: String,
+    #[serde(default = "default_gif_approval_score")]
+    pub gif_approval_score: i32,
 }
 
 impl Default for StorageConfig {
@@ -111,6 +113,7 @@ impl Default for StorageConfig {
             cache_dir: default_cache_dir(),
             twemoji_base_url: default_twemoji_base_url(),
             media_pool_scope: default_media_pool_scope(),
+            gif_approval_score: default_gif_approval_score(),
         }
     }
 }
@@ -325,6 +328,10 @@ impl AppConfig {
             "DATABASE_URL (or database.url) must be set"
         );
         anyhow::ensure!(
+            self.storage.gif_approval_score > 0,
+            "storage.gif_approval_score must be positive"
+        );
+        anyhow::ensure!(
             self.reputation.max_delta > 0 && self.reputation.max_delta <= 100,
             "reputation.max_delta must be in 1..=100"
         );
@@ -368,6 +375,9 @@ fn default_twemoji_base_url() -> String {
 }
 fn default_media_pool_scope() -> String {
     "chat".to_owned()
+}
+fn default_gif_approval_score() -> i32 {
+    1
 }
 fn default_llm_base_url() -> String {
     "https://api.openai.com/v1".to_owned()

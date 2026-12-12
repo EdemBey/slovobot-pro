@@ -149,6 +149,7 @@ async fn process_message(bot: &AppBot, msg: &Message, state: &AppState) -> AppRe
                         replied.id.0,
                         actor.id.0 as i64,
                         v,
+                        state.cfg.storage.gif_approval_score,
                     )
                     .await?
                 {
